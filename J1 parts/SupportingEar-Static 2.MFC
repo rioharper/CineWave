@@ -1,0 +1,16 @@
+[StartTime]
+SupportingEar-Static 2.MFC=1s
+[SolverState]
+SupportingEar-Static 2.MFC=2
+[MainFrame]
+SupportingEar-Static 2.MFC=MCAAAAAAAAAAAAAABAAAAAAAPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPMBCAAAAAJFBAAAAAEIDAAAAAMCCAAAAA
+[ShowMin]
+SupportingEar-Static 2.MFC=No
+[SolverType]
+SupportingEar-Static 2.MFC=Linear Analysis
+[StudyType]
+SupportingEar-Static 2.MFC=0
+[StudyName]
+SupportingEar-Static 2.MFC=Static 2
+[Solver]
+SupportingEar-Static 2.MFC=Sparse
