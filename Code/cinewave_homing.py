@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+cinewave_homing.py — Generalizable hard-stop homing for CineWave joints.
+
+Usage as a module:
+    from cinewave_homing import home_joint, JointHomingConfig
+
+    config = JointHomingConfig(
+        motor_id=5,
+        hard_stop_to_center=1.2,
+        label="J5 Wrist Pitch",
+    )
+    controller = await home_joint(config)
+
+Usage standalone:
+    python3 cinewave_homing.py --id 5 --offset 1.2
+    python3 cinewave_homing.py --id 5 --measure
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Optional
+
+import moteus
+
+
+# ─── Per-Joint Configuration ─────────────────────────────────────────────────
+
+@dataclass
+class JointHomingConfig:
+    """All tunable parameters for homing a single joint."""
+
+    # ── Required ──
+    motor_id: int                           # moteus CAN ID
+    hard_stop_to_center: float              # motor revs from hard stop to output zero
+
+    # ── Identity ──
+    label: str = ""                         # human-readable name (auto-filled if blank)
+
+    # ── Homing motion ──
+    homing_velocity: float = -0.5           # rev/s — sign sets direction toward stop
+    homing_max_torque: float = 0.15         # Nm — keep low to protect mechanism
+    stall_torque_threshold: float = 0.10    # Nm — "contact" if torque exceeds this
+    stall_velocity_threshold: float = 0.05  # rev/s — "not moving" if |vel| < this
+    stall_confirm_time: float = 0.25        # seconds of sustained stall to confirm
+    homing_timeout: float = 15.0            # seconds — abort if exceeded
+
+    # ── Centering motion ──
+    centering_velocity_limit: float = 2.0   # rev/s — max speed while moving to center
+    centering_accel_limit: float = 4.0      # rev/s² — max accel while centering
+    centering_max_torque: float = 0.8       # Nm — torque budget for centering move
+    centering_tolerance: float = 0.02       # rev — "arrived" if |error| < this
+    centering_settle_velocity: float = 0.05 # rev/s — "settled" if |vel| < this
+
+    # ── Post-homing limits ──
+    position_limit: Optional[float] = None  # motor revs ± from center; None = no limits
+    gear_ratio: float = 1.0                 # for display purposes (output deg = motor rev / ratio * 360)
+
+    # ── Loop rate ──
+    loop_period: float = 0.02              # seconds (50 Hz default)
+
+    def __post_init__(self):
+        if not self.label:
+            self.label = f"Motor {self.motor_id}"
+
+
+# ─── Preset Configs for CineWave ─────────────────────────────────────────────
+
+# Capstan-driven wrist joints share most tuning parameters.
+# Adjust hard_stop_to_center and homing_velocity sign per joint.
+
+CINEWAVE_JOINTS: dict[str, JointHomingConfig] = {
+    "J4": JointHomingConfig(
+        motor_id=4,
+        hard_stop_to_center=0.8,        
+        label="J4 Wrist Yaw",
+        homing_velocity=-0.5,
+        homing_max_torque=0.15,
+        stall_torque_threshold=0.10,
+        position_limit=0.875,
+        gear_ratio=7.0,
+    ),
+    "J5": JointHomingConfig(
+        motor_id=5,
+        hard_stop_to_center=1.2,
+        label="J5 Wrist Pitch",
+        homing_velocity=-0.5,
+        homing_max_torque=0.15,
+        stall_torque_threshold=0.10,
+        position_limit=0.875,
+        gear_ratio=7.0,
+    ),
+    "J6": JointHomingConfig(
+        motor_id=6,
+        hard_stop_to_center=0.8,        # TODO: measure with --measure
+        label="J6 Wrist Roll",
+        homing_velocity=-0.5,
+        homing_max_torque=0.15,
+        stall_torque_threshold=0.10,
+        position_limit=0.875,
+        gear_ratio=7.0,
+    ),
+}
+
+
+# ─── Homing State Machine ───────────────────────────────────────────────────
+
+class HomingState(Enum):
+    IDLE = "IDLE"
+    SEEKING_STOP = "SEEKING_STOP"
+    CONFIRMING_STALL = "CONFIRMING_STALL"
+    ZEROING = "ZEROING"
+    CENTERING = "CENTERING"
+    COMPLETE = "COMPLETE"
+    FAILED = "FAILED"
+
+
+class HomingError(RuntimeError):
+    """Raised when a homing sequence fails."""
+    def __init__(self, config: JointHomingConfig, state: HomingState, reason: str):
+        self.config = config
+        self.state = state
+        self.reason = reason
+        super().__init__(f"[{config.label}] Homing failed in {state.value}: {reason}")
+
+
+# ─── Core Homing Function ───────────────────────────────────────────────────
+
+async def home_joint(
+    config: JointHomingConfig,
+    transport=None,
+    verbose: bool = True,
+) -> moteus.Controller:
+    """
+    Execute a hard-stop homing sequence for a single joint.
+
+    Parameters
+    ----------
+    config : JointHomingConfig
+        All per-joint parameters (ID, offset, torque limits, etc.).
+    transport : moteus transport, optional
+        Shared transport for multi-controller setups. If None, one is
+        auto-created (fine for single-joint testing).
+    verbose : bool
+        Print status messages during homing.
+
+    Returns
+    -------
+    moteus.Controller
+        The controller object, zeroed at output center with limits applied.
+
+    Raises
+    ------
+    HomingError
+        If homing times out or encounters an unrecoverable fault.
+    """
+
+    tag = config.label
+
+    def log(msg: str):
+        if verbose:
+            print(f"[{tag}] {msg}")
+
+    # ── Build controller with torque + position + velocity in query ──
+    qr = moteus.QueryResolution()
+    qr.mode = moteus.INT8
+    qr.position = moteus.F32
+    qr.velocity = moteus.F32
+    qr.torque = moteus.F32
+
+    c = moteus.Controller(
+        id=config.motor_id,
+        query_resolution=qr,
+        transport=transport,
+    )
+
+    state = HomingState.IDLE
+    stall_start_time: Optional[float] = None
+    home_start_time: Optional[float] = None
+
+    log(f"Starting homing (ID={config.motor_id}, "
+        f"offset={config.hard_stop_to_center} rev)")
+
+    # ── Phase 0: Clear faults, disable limits ──
+    await c.set_stop()
+    await asyncio.sleep(0.1)
+
+    result = await c.query()
+    mode = result.values.get(moteus.Register.MODE, None)
+    init_pos = result.values.get(moteus.Register.POSITION, 0)
+    log(f"Initial mode={mode}, pos={init_pos:.3f} rev")
+
+    if mode == 1:
+        log("Fault detected, clearing...")
+        await c.set_stop()
+        await asyncio.sleep(0.5)
+
+    # Disable position limits and max_position_slip before homing
+    stream = moteus.Stream(c)
+    await stream.command(b"conf set servopos.position_min NaN\n")
+    await asyncio.sleep(0.02)
+    await stream.command(b"conf set servopos.position_max NaN\n")
+    await asyncio.sleep(0.02)
+    await stream.command(b"conf set servo.max_position_slip NaN\n")
+    await asyncio.sleep(0.02)
+    log("Position limits disabled")
+
+    await c.set_stop()
+    await asyncio.sleep(0.1)
+
+    state = HomingState.SEEKING_STOP
+    home_start_time = time.monotonic()
+    log("Phase 1: Seeking hard stop...")
+
+    # ── Main loop ──
+    while True:
+        loop_start = time.monotonic()
+        elapsed = loop_start - home_start_time
+
+        # ── Timeout guard ──
+        if elapsed > config.homing_timeout and state in (
+            HomingState.SEEKING_STOP,
+            HomingState.CONFIRMING_STALL,
+        ):
+            await c.set_stop()
+            raise HomingError(config, state, f"timed out after {elapsed:.1f}s")
+
+        # ── SEEKING_STOP ──
+        if state == HomingState.SEEKING_STOP:
+            result = await c.set_position(
+                position=math.nan,
+                velocity=config.homing_velocity,
+                maximum_torque=config.homing_max_torque,
+                query=True,
+            )
+
+            mode = result.values.get(moteus.Register.MODE, 0)
+            pos = result.values.get(moteus.Register.POSITION, 0)
+            vel = result.values.get(moteus.Register.VELOCITY, 0)
+            torque = result.values.get(moteus.Register.TORQUE, 0)
+
+            # Periodic status print
+            if verbose and int(elapsed / 0.5) != int((elapsed - config.loop_period) / 0.5):
+                log(f"  t={elapsed:5.1f}s  pos={pos:+7.3f}  "
+                    f"vel={vel:+6.3f}  torque={torque:+6.3f} Nm")
+
+            # Fault recovery
+            if mode == 1:
+                log(f"Motor faulted at pos={pos:.3f}, clearing...")
+                await c.set_stop()
+                await asyncio.sleep(0.3)
+                home_start_time = time.monotonic()
+                await asyncio.sleep(config.loop_period)
+                continue
+
+            # Stall detection
+            is_stalled = (
+                abs(vel) < config.stall_velocity_threshold
+                and abs(torque) > config.stall_torque_threshold
+            )
+
+            if is_stalled:
+                if stall_start_time is None:
+                    stall_start_time = time.monotonic()
+                    state = HomingState.CONFIRMING_STALL
+                    log(f"Contact? pos={pos:.3f}, torque={torque:.3f} Nm")
+            else:
+                stall_start_time = None
+
+        # ── CONFIRMING_STALL ──
+        elif state == HomingState.CONFIRMING_STALL:
+            result = await c.set_position(
+                position=math.nan,
+                velocity=config.homing_velocity,
+                maximum_torque=config.homing_max_torque,
+                query=True,
+            )
+
+            pos = result.values.get(moteus.Register.POSITION, 0)
+            vel = result.values.get(moteus.Register.VELOCITY, 0)
+            torque = result.values.get(moteus.Register.TORQUE, 0)
+
+            is_stalled = (
+                abs(vel) < config.stall_velocity_threshold
+                and abs(torque) > config.stall_torque_threshold
+            )
+
+            if not is_stalled:
+                log("False stall, resuming search...")
+                stall_start_time = None
+                state = HomingState.SEEKING_STOP
+            elif (time.monotonic() - stall_start_time) >= config.stall_confirm_time:
+                log(f"Hard stop CONFIRMED at pos={pos:.3f} rev "
+                    f"(torque={torque:.3f} Nm)")
+                state = HomingState.ZEROING
+
+        # ── ZEROING ──
+        elif state == HomingState.ZEROING:
+            await c.set_stop()
+            await asyncio.sleep(0.1)
+
+            log("Setting encoder reference (rezero at hard stop)...")
+            stream = moteus.Stream(c)
+            await stream.command(b"d rezero 0\n")
+            await asyncio.sleep(0.05)
+
+            result = await c.query()
+            new_pos = result.values.get(moteus.Register.POSITION, 0)
+            log(f"Position after rezero: {new_pos:.4f} rev")
+
+            state = HomingState.CENTERING
+            log(f"Phase 2: Centering (+{config.hard_stop_to_center} rev)...")
+
+        # ── CENTERING ──
+        elif state == HomingState.CENTERING:
+            result = await c.set_position(
+                position=config.hard_stop_to_center,
+                velocity=0.0,
+                velocity_limit=config.centering_velocity_limit,
+                accel_limit=config.centering_accel_limit,
+                maximum_torque=config.centering_max_torque,
+                query=True,
+            )
+
+            pos = result.values.get(moteus.Register.POSITION, 0)
+            vel = result.values.get(moteus.Register.VELOCITY, 0)
+
+            if verbose and int(elapsed / 0.5) != int((elapsed - config.loop_period) / 0.5):
+                log(f"  CENTERING: pos={pos:+7.3f}  vel={vel:+6.3f}  "
+                    f"(target={config.hard_stop_to_center})")
+
+            error = abs(pos - config.hard_stop_to_center)
+            if error < config.centering_tolerance and abs(vel) < config.centering_settle_velocity:
+                log(f"Arrived at center: pos={pos:.3f} rev")
+
+                # Rezero so center = 0.0
+                await c.set_stop()
+                await asyncio.sleep(0.05)
+                stream = moteus.Stream(c)
+                await stream.command(b"d rezero 0\n")
+                await asyncio.sleep(0.05)
+
+                state = HomingState.COMPLETE
+
+        # ── COMPLETE ──
+        elif state == HomingState.COMPLETE:
+            # Apply symmetric position limits if configured
+            if config.position_limit is not None:
+                lim = config.position_limit
+                log(f"Applying limits: ±{lim:.3f} motor rev")
+                stream = moteus.Stream(c)
+                await stream.command(f"conf set servopos.position_min {-lim}\n".encode())
+                await stream.command(f"conf set servopos.position_max {lim}\n".encode())
+
+            result = await c.query()
+            final_pos = result.values.get(moteus.Register.POSITION, 0)
+            total_time = time.monotonic() - home_start_time
+
+            log(f"Homing complete in {total_time:.1f}s")
+            log(f"  Center: {final_pos:.4f} rev")
+            if config.position_limit is not None:
+                log(f"  Limits: ±{config.position_limit:.3f} motor rev")
+            if config.gear_ratio != 1.0:
+                output_range = config.position_limit or config.hard_stop_to_center
+                log(f"  Output range: ±{output_range / config.gear_ratio * 360:.1f}°")
+
+            return c
+
+        # ── Pace the loop ──
+        dt = time.monotonic() - loop_start
+        sleep_time = max(0, config.loop_period - dt)
+        await asyncio.sleep(sleep_time)
+
+
+# ─── Sequential Multi-Joint Homing ───────────────────────────────────────────
+
+async def home_joints(
+    configs: list[JointHomingConfig],
+    transport=None,
+    verbose: bool = True,
+) -> dict[int, moteus.Controller]:
+    """
+    Home multiple joints sequentially. Returns a dict mapping motor ID
+    to its Controller object.
+
+    Raises HomingError on the first joint that fails (remaining joints
+    are not attempted).
+    """
+    controllers: dict[int, moteus.Controller] = {}
+
+    for cfg in configs:
+        c = await home_joint(cfg, transport=transport, verbose=verbose)
+        controllers[cfg.motor_id] = c
+
+    return controllers
+
+
+# ─── Calibration Helper ─────────────────────────────────────────────────────
+
+async def measure_offset(motor_id: int, transport=None):
+    """
+    Interactive helper to measure hard_stop_to_center for a joint.
+
+    Run the normal homing sequence first (so hard stop = 0), then
+    manually position the joint at center and read the motor position.
+    """
+    c = moteus.Controller(id=motor_id, transport=transport)
+
+    result = await c.query()
+    pos = result.values.get(moteus.Register.POSITION, 0)
+
+    print(f"Motor {motor_id} current position: {pos:.4f} rev")
+    print()
+    print("Manually move the joint to the desired center, then press Enter...")
+    await asyncio.get_event_loop().run_in_executor(None, input)
+
+    result = await c.query()
+    pos = result.values.get(moteus.Register.POSITION, 0)
+    print(f"\n  hard_stop_to_center = {pos:.4f}  # motor revolutions")
+    print(f"\nPaste this value into your JointHomingConfig.")
+
+    return pos
+
+
+# ─── CLI Entry Point ─────────────────────────────────────────────────────────
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="CineWave joint homing utility",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+examples:
+  %(prog)s --id 5 --offset 1.2          Home motor 5 with offset 1.2 rev
+  %(prog)s --joint J5                    Home J5 using preset config
+  %(prog)s --joint J4 J5 J6             Home all wrist joints sequentially
+  %(prog)s --id 5 --measure             Measure hard_stop_to_center for motor 5
+  %(prog)s --all-wrist                   Home J4, J5, J6 with preset configs
+""",
+    )
+
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--id", type=int,
+        help="moteus CAN ID of the motor to home",
+    )
+    group.add_argument(
+        "--joint", nargs="+", choices=list(CINEWAVE_JOINTS.keys()),
+        help="Joint name(s) to home using preset configs",
+    )
+    group.add_argument(
+        "--all-wrist", action="store_true",
+        help="Home all wrist joints (J4, J5, J6) sequentially",
+    )
+
+    parser.add_argument(
+        "--offset", type=float, default=1.0,
+        help="Hard-stop-to-center distance in motor revs (used with --id)",
+    )
+    parser.add_argument(
+        "--velocity", type=float, default=-0.5,
+        help="Homing velocity in rev/s (sign = direction toward stop)",
+    )
+    parser.add_argument(
+        "--max-torque", type=float, default=0.15,
+        help="Maximum homing torque in Nm",
+    )
+    parser.add_argument(
+        "--measure", action="store_true",
+        help="Run the offset measurement helper instead of homing",
+    )
+    parser.add_argument(
+        "--quiet", action="store_true",
+        help="Suppress periodic status prints",
+    )
+
+    args = parser.parse_args()
+
+    # ── Measure mode ──
+    if args.measure:
+        if args.id is None:
+            parser.error("--measure requires --id")
+        asyncio.run(measure_offset(args.id))
+        return
+
+    # ── Build config(s) ──
+    if args.id is not None:
+        configs = [
+            JointHomingConfig(
+                motor_id=args.id,
+                hard_stop_to_center=args.offset,
+                homing_velocity=args.velocity,
+                homing_max_torque=args.max_torque,
+            )
+        ]
+    elif args.all_wrist:
+        configs = [CINEWAVE_JOINTS[j] for j in ("J4", "J5", "J6")]
+    else:
+        configs = [CINEWAVE_JOINTS[j] for j in args.joint]
+
+    # ── Run homing ──
+    async def run():
+        controllers = await home_joints(configs, verbose=not args.quiet)
+        print(f"\nAll {len(controllers)} joint(s) homed successfully.")
+        return controllers
+
+    try:
+        asyncio.run(run())
+    except HomingError as e:
+        print(f"\nHoming failed: {e}")
+        exit(1)
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        exit(1)
+
+
+if __name__ == "__main__":
+    main()
