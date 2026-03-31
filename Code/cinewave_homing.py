@@ -87,9 +87,9 @@ CINEWAVE_JOINTS: dict[str, JointHomingConfig] = {
     ),
     "J5": JointHomingConfig(
         motor_id=5,
-        hard_stop_to_center=1.2,
+        hard_stop_to_center=-1.0,
         label="J5 Wrist Pitch",
-        homing_velocity=-0.5,
+        homing_velocity=0.5,
         homing_max_torque=0.15,
         stall_torque_threshold=0.10,
         position_limit=0.875,
@@ -179,6 +179,8 @@ async def home_joint(
         transport=transport,
     )
 
+    stream = moteus.Stream(c)
+
     state = HomingState.IDLE
     stall_start_time: Optional[float] = None
     home_start_time: Optional[float] = None
@@ -201,7 +203,6 @@ async def home_joint(
         await asyncio.sleep(0.5)
 
     # Disable position limits and max_position_slip before homing
-    stream = moteus.Stream(c)
     await stream.command(b"conf set servopos.position_min NaN\n")
     await asyncio.sleep(0.02)
     await stream.command(b"conf set servopos.position_max NaN\n")
@@ -305,7 +306,6 @@ async def home_joint(
             await asyncio.sleep(0.1)
 
             log("Setting encoder reference (rezero at hard stop)...")
-            stream = moteus.Stream(c)
             await stream.command(b"d rezero 0\n")
             await asyncio.sleep(0.05)
 
@@ -341,7 +341,6 @@ async def home_joint(
                 # Rezero so center = 0.0
                 await c.set_stop()
                 await asyncio.sleep(0.05)
-                stream = moteus.Stream(c)
                 await stream.command(b"d rezero 0\n")
                 await asyncio.sleep(0.05)
 
@@ -353,7 +352,6 @@ async def home_joint(
             if config.position_limit is not None:
                 lim = config.position_limit
                 log(f"Applying limits: ±{lim:.3f} motor rev")
-                stream = moteus.Stream(c)
                 await stream.command(f"conf set servopos.position_min {-lim}\n".encode())
                 await stream.command(f"conf set servopos.position_max {lim}\n".encode())
 
@@ -369,6 +367,10 @@ async def home_joint(
                 output_range = config.position_limit or config.hard_stop_to_center
                 log(f"  Output range: ±{output_range / config.gear_ratio * 360:.1f}°")
 
+            try:
+                stream.close()
+            except Exception:
+                pass
             return c
 
         # ── Pace the loop ──
