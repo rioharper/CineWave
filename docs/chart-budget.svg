@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="190" viewBox="0 0 720 190" role="img">
+  <text x="16.0" y="24.0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="14" fill="#adbac7" text-anchor="start" font-weight="bold">Control-cycle software budget</text>
+  <text x="16.0" y="42.0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" fill="#8b949e" text-anchor="start" font-weight="normal">4 joints · interpolate + slew, 2000 samples on this machine</text>
+  <rect x="16.0" y="78.0" width="688.0" height="30.0" rx="2" fill="#8b949e33" opacity="0.5"/>
+  <rect x="16.0" y="78.0" width="2.0" height="30.0" rx="2" fill="#3fb950" opacity="1.0"/>
+  <text x="16.0" y="70.0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" fill="#adbac7" text-anchor="start" font-weight="normal">p50 2.8 µs   ·   p99 4.9 µs   of 20000 µs per cycle (0.02% used)</text>
+  <text x="704.0" y="128.0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10" fill="#8b949e" text-anchor="end" font-weight="normal">20000 µs (50 Hz)</text>
+  <text x="16.0" y="128.0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10" fill="#8b949e" text-anchor="start" font-weight="normal">Python overhead only — the moteus CAN round-trip is excluded and dominates on real hardware.</text>
+</svg>
