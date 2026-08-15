@@ -971,19 +971,60 @@ operator's placement error rather than adding to it.
 
 So zero is still repeatable. What is wrong is only the assumption that it lands on 0.
 
-### What has to change
+### What changed — RESOLVED 2026-08-15
 
-The frame the controller ends up in is offset from the mark by up to 2.25°, and everything
-that consumes a surveyed limit has to be in that same frame or none of them are:
+The grid is the reference the joint has, so the fix records which point zeroing landed on
+rather than demanding one the controller cannot represent:
 
-- `_apply_zero` must record the achieved residual rather than assert it is zero, and stamp
-  `servopos` shifted by it — otherwise the firmware window sits up to 2.25° off the travel
-  it is supposed to bound, on a joint whose whole declared travel is ±4.5°.
-- The residual belongs in the survey record. Re-zeroing later should assert the **same**
-  grid point is reached, which is a much stronger check than the current one: it proves the
-  mark was found again, not merely that a rezero was accepted.
-- `config.position_range` and `calibration.matches_servopos` have to return and compare
-  the shifted range, or the software clamp and the preflight disagree with the firmware.
+- `JointTravel.zero_residual` holds it, established at the first zeroing and validated
+  against half a rotor turn on load.
+- `controller_limits()` is `limits()` shifted by it, and `servopos`, `position_range()` and
+  `matches_servopos()` all moved into that frame. Otherwise the firmware window sits up to
+  2.25° off the travel it bounds, on a joint whose entire declared travel is ±4.5°.
+- **The check got stronger, not weaker — and it has a precise blind spot.** The residual
+  tracks sub-turn placement 1:1, so zeroing now verifies the operator parked on the mark to
+  0.18°, which the old "did rezero return 0" could not express at all. But a **whole rotor
+  turn** of error shifts the pose and the lattice point together, leaving the residual
+  identical: nothing on the bus can see it, because the encoder is absolute only within one
+  turn — the same fact that creates the lattice. The mark must therefore be unambiguous at
+  turn scale and precise beneath it. Writing the test is what surfaced this; the first
+  version asserted a whole-turn error would be *caught*, and it is not.
+- A record with no residual has never been zeroed, so `matches_servopos` returns False for
+  it and the preflight says "run zero" instead of comparing against a frame the controller
+  is not standing in.
+
+### The capstan joints are where this bites hardest
+
+The lattice spacing is one rotor turn, so it scales with the reduction: **4.5° at 80:1,
+72° at J4's 5:1, 360° direct.** J4 centres itself 0.22 rev (79°) from its hard stop, and an
+uncompensated snap of up to 36° would put it nearly half that from centre and call it zero.
+`homing.py` now reads both residuals back — compensating the centring target with the one
+from the stop, and stamping travel limits in the frame the second rezero produced.
+
+Neither has been measured on a capstan joint. The correction follows from the 80:1
+measurement and the mechanism, so **verify it on J4 when the capstan goes on.**
+
+### Zero is not the mechanical centre, and no rezero can make it be
+
+Writing the homing correction surfaced the part that survives it. The lattice's phase is
+set by the physical rotor angle, so the reported value at a given pose is fixed modulo one
+rotor turn — whichever point you snap to, the mechanical centre sits within half a turn of
+reported zero and **nothing can close that gap**: ±2.25° on J1-J3, **±36° on J4-J5**.
+
+What is achievable is that every limit bounds the correct physical arc regardless, because
+the window is stamped in the same frame. The simulator asserts precisely that — servopos,
+mapped back through the offset, must bound the joint's real travel about its real centre —
+and it holds to within the centring tolerance, which is what bounds where the centring move
+actually stopped.
+
+The visible consequence on a capstan joint is that **reported travel is asymmetric about
+zero while the joint's travel is symmetric about its centre**: ±0.26 rev can come out as
+`[-0.36, +0.16]`. Correct, and guaranteed to look like a bug to the next person.
+
+The test that caught this originally asserted the joint "is zeroed at its center", which
+had been true for as long as the simulator rezeroed exactly. Rewriting it was not a matter
+of loosening a tolerance — the old assertion was testing the *labelling* and the invariant
+that matters is the *geometry*.
 
 ### Why nothing caught it
 
@@ -1228,7 +1269,13 @@ next actions.
 | 2026-08-15 | Stiction varies **1.5x inside 7°** of J1's travel — site 1 is 30% freer than either neighbour, both directions agreeing to 8% |
 | 2026-08-15 | J1 `ki 30000` at `ki/kp` 1.17 overshot **0.71%** where J2 at the identical ratio overshot 0% — the ratio ports approximately, not exactly |
 | 2026-08-15 | **J1 tuned: kp 25600 / kd 320 / ki 25000 / ilimit 45 → 1.91′ resting, 0.00% overshoot**, written to flash |
-| 2026-08-15 | **J1 complete through §4 step 12.** J1-J3 all now await only the travel survey, which Finding 20 blocks |
+| 2026-08-15 | **J1 complete through §4 step 12.** J1-J3 all now await only the travel survey |
+| 2026-08-15 | J1's tuned config written to flash and verified by readback |
+| 2026-08-15 | **J4 moved out of the active JOINT_DEFS** — ratio 1.0 with no capstan made the whole arm uncommandable |
+| 2026-08-15 | **Finding 20 resolved**: `zero_residual` recorded in the survey, everything downstream moved into the controller's frame |
+| 2026-08-15 | Zeroing now asserts the SAME lattice point the survey reached, which is a stronger check than "rezero returned 0" |
+| 2026-08-15 | `homing.py` compensates both rezero snaps — the lattice is **72° on a 5:1 capstan**, against J4's 79° centring offset |
+| 2026-08-15 | `sim.py` models the lattice, so the tests now run against a device that refuses the way the firmware does |
 
 ---
 
@@ -1280,6 +1327,9 @@ next actions.
   (J4 needed re-seating for *position* — Finding 17 — which is a different question the
   bonding tests cannot answer). **J5 and J6 remain unknown**; check before each goes into a
   housing, not after.
+- **The lattice correction is unverified on a capstan joint.** `homing.py`'s compensation
+  is derived from the 80:1 measurement and the mechanism, and 5:1 puts the worst-case snap
+  at 36°. Verify on J4 when the capstan is fitted, before trusting a homed centre.
 - **J1's breakaway is now capped to a ±3.5° sample** (Finding 19). It is a valid number for
   the angles probed and it is not the revolution-wide uniformity figure §5 describes. Until
   the survey widens the budget, read it with `site_span_deg` beside it.

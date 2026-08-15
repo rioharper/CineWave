@@ -87,6 +87,7 @@ import moteus
 
 import calibration
 import config
+from dataclasses import replace
 from calibration import JointTravel
 from config import joint_def, joint_torque_limit
 # Imported rather than restated: the bus and thermal abort thresholds are
@@ -609,7 +610,7 @@ async def _stamp_servopos(stream, entry: JointTravel) -> None:
     Never flashed.  `conf write` would make the evidence permanent and
     therefore worthless, and it persists everything else staged along with it.
     """
-    low, high = entry.limits()
+    low, high = entry.controller_limits()
     await stream.command(f"conf set servopos.position_min {low}\n".encode())
     await asyncio.sleep(0.02)
     await stream.command(f"conf set servopos.position_max {high}\n".encode())
@@ -715,7 +716,7 @@ async def cmd_survey(controller, stream, args) -> None:
     # is the one moment zeroing costs nothing.
     if abs(session.position - zero) <= AT_MARK_TOLERANCE:
         print("\nStill standing on the zero mark — zeroing here.")
-        await _apply_zero(controller, stream, entry)
+        entry = await _apply_zero(controller, stream, entry)
     else:
         print(f"\nThe joint is {_deg(session.position - zero):+.2f} deg off the "
               f"zero mark, so it has NOT been zeroed.\n"
@@ -756,25 +757,84 @@ below is measured from it. Take the time.""")
             f"zeroing here would put the frame in the wrong place. Re-run and "
             f"press z, then q, without jogging in between.")
 
-    await _apply_zero(controller, stream, entry)
+    entry = await _apply_zero(controller, stream, entry)
 
 
-async def _apply_zero(controller, stream, entry: JointTravel) -> None:
-    """Take the current pose as zero and put the surveyed limits in force."""
+async def _apply_zero(controller, stream, entry: JointTravel) -> JointTravel:
+    """Take the current pose as zero and put the surveyed limits in force.
+
+    `d rezero 0` does NOT leave the controller reading 0 on a geared joint.
+    The rotor encoder is absolute within one rotor turn and nothing sits on the
+    output, so the achievable positions form a lattice one rotor turn apart —
+    4.5 deg at 80:1 — and the rezero snaps to the nearest point on it.  J1
+    measured a residual of −0.0037537 joint rev (−1.35 deg) where this code
+    used to demand < 0.0005, so it refused every geared joint (Finding 20).
+
+    That is not a defect to work around, it is the reference the joint has.  So
+    the residual is recorded and everything downstream is moved into the frame
+    it defines, and the check gets *stronger* rather than being relaxed:
+
+      first zeroing    record where the lattice put the mark
+      every later one  require the SAME residual, to AT_MARK_TOLERANCE
+
+    The second is a much better test than "did rezero return 0", and it is
+    worth being precise about what it can and cannot see.
+
+    WHAT IT CATCHES.  The residual tracks sub-turn placement 1:1 — park 0.2 deg
+    off the mark and the residual moves 0.2 deg — so this is a check on the
+    operator's parking to AT_MARK_TOLERANCE (0.18 deg), which is far finer than
+    anything the old check could express.
+
+    WHAT IT CANNOT.  Being off by a WHOLE rotor turn shifts the pose and the
+    lattice point together, so the residual is unchanged and this is blind to
+    it.  Nothing on the bus can see it: the rotor encoder is absolute only
+    within one turn, which is the same fact that creates the lattice.  So the
+    mark has to be unambiguous at turn scale — 4.5 deg at 80:1, 72 deg at a 5:1
+    capstan — and precise beneath it.  Both are easy for a scribed line and
+    neither is achievable by "about where it was last time".
+
+    Returns the entry, updated with the residual if this was the first zeroing.
+    """
     await controller.set_stop()
     await asyncio.sleep(0.05)
     await stream.command(b"d rezero 0\n")
     await asyncio.sleep(0.05)
 
     state = await controller.query()
-    position = state.values[R.POSITION]
-    if abs(position) > AT_MARK_TOLERANCE:
+    residual = state.values[R.POSITION]
+    half_turn = entry.rotor_turn() / 2.0
+
+    # Geometry, not tuning: no lattice point is further than half a turn from
+    # what was asked for. Past that, something other than the snap moved.
+    if abs(residual) > half_turn + AT_MARK_TOLERANCE:
         raise RuntimeError(
-            f"rezero did not take — the controller still reads "
-            f"{position:+.5f} joint rev where it should read 0")
+            f"rezero landed {_deg(residual):+.3f} deg from the mark, more than "
+            f"the {_deg(half_turn):.3f} deg half-rotor-turn that snapping can "
+            f"account for. Either the joint moved during the rezero, or "
+            f"gear_ratio {entry.gear_ratio:g} is wrong for this joint.")
+
+    if entry.zero_residual is None:
+        entry = replace(entry, zero_residual=residual)
+        calibration.save(entry)
+        print(f"  zero landed {_deg(residual):+.3f} deg from the mark — the "
+              f"nearest point the controller can represent on its "
+              f"{_deg(entry.rotor_turn()):.2f} deg lattice. Recorded; every "
+              f"later zeroing must reach this same point.")
+    elif abs(residual - entry.zero_residual) > AT_MARK_TOLERANCE:
+        off = residual - entry.zero_residual
+        raise RuntimeError(
+            f"not on the mark: zeroing here leaves {_deg(residual):+.3f} deg "
+            f"of residual against the {_deg(entry.zero_residual):+.3f} the "
+            f"survey recorded, so the joint is {_deg(off):+.3f} deg from where "
+            f"that travel was measured from. Park it properly on the mark "
+            f"({entry.zero_mark}) and re-run.\n"
+            f"      Note this cannot see a WHOLE rotor turn of error "
+            f"({_deg(entry.rotor_turn()):.2f} deg) — the residual is identical "
+            f"there and nothing on the bus can tell. Check the mark by eye.")
 
     await _stamp_servopos(stream, entry)
     await controller.set_stop()
+    return entry
 
     low, high = entry.limits()
     print(f"\n{entry.label} is zeroed on its mark.")

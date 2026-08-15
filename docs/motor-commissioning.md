@@ -5,8 +5,8 @@ Derived from bringing up **J1 · Base** (motor id 1, mj5208 + moteus r4.11 + HD-
 *inferred*.  **J1, J2 and J3 are complete through §4 steps 0-12** — bare-motor stage,
 drive attached, breakaway measured and PID tuned.  J1 was tuned **with the rest of the arm
 on it**, which makes it the first joint commissioned against a real travel limit rather
-than a free flange; §4c exists because of it.  Step 13, the travel survey, is blocked on
-Finding 20 for all three.  **J4 is complete through §4 step 6** and
+than a free flange; §4c exists because of it.  Step 13, the travel survey, is
+outstanding on all three.  **J4 is complete through §4 step 6** and
 ready for its capstan — its magnet was found bonded but misaligned (Finding 17), re-seated,
 and now carries the cleanest offset table on the machine.  J5–J6 follow the same sequence.
 
@@ -869,7 +869,7 @@ lives only on the machine; the survey therefore prints a `JOINT_DEFS` block to p
 into `config.py`, and startup prints a line whenever the two have drifted apart.  That
 drift is not a fault — the measurement is in force either way — but it must be audible.
 
-### BLOCKED 2026-08-15 — zero cannot be placed where the mark is
+### RESOLVED 2026-08-15 — zero cannot be placed where the mark is
 
 Measured on J1 with the ratio set: `d rezero 0` returns **−0.0037537 output rev
 (−1.35°)**, and the achievable positions turn out to lie on a grid one rotor
@@ -878,17 +878,81 @@ rotor-side encoder and nothing on the output, the controller knows the output
 angle only modulo 1/N of a revolution and will not pretend otherwise.  Zero can
 therefore only be placed to **±2.25°** on J1-J3.
 
-`travel.py` catches this and refuses (`rezero did not take`), so the scheme
-below does not currently run on hardware at all.  The grid is repeatable and
-set by the physical pose, so the *scheme* is sound — what is wrong is the
-assumption that rezero lands on 0.  See Finding 20 for the measurements and for
-what has to change: the residual has to be recorded in the survey, `servopos`
-stamped in the shifted frame, and `position_range` / `matches_servopos` moved
-into that same frame so the software clamp and the firmware window agree.
+`travel.py` used to catch this and refuse (`rezero did not take`), which would
+have rejected every geared joint on the arm.  **The grid is not a defect — it is
+the reference the joint has**, and the fix is to record which point it landed
+on rather than to demand a point the controller cannot represent:
 
-**Do not run `travel.py survey` or `zero` on a geared joint until that lands.**
-The tuning stages of §4 are unaffected — they measure direction, breakaway and
-gains, none of which depend on where zero is.
+| | |
+|---|---|
+| `JointTravel.zero_residual` | where the mark ended up, established at the first zeroing |
+| `controller_limits()` | `limits()` shifted by it — the frame the controller reports in |
+| `servopos`, `position_range()`, `matches_servopos()` | all now in that frame |
+
+**The check got stronger rather than being relaxed**, and it is worth being
+precise about what it can and cannot see.
+
+*What it catches.*  The residual tracks sub-turn placement **1:1** — park 0.2°
+off the mark and the residual moves 0.2° — so zeroing now verifies the
+operator's parking to `AT_MARK_TOLERANCE` (0.18°).  The old check could not
+express that at all; it asked "did rezero return 0", which the firmware can
+only answer by luck.
+
+*What it cannot.*  Being off by a **whole rotor turn** shifts the pose and the
+lattice point together, so the residual is unchanged and the check is blind to
+it.  Nothing on the bus can see it — the rotor encoder is absolute only within
+one turn, which is the same fact that creates the lattice.  So the mark has to
+be **unambiguous at turn scale** (4.5° here, 72° on a capstan) and **precise
+beneath it**.  A scribed line is both; "about where it was last time" is
+neither.
+
+The quantization also works *for* the operator.  Parking on the mark to the
+0.006° claimed above moves the rotor 0.48° at 80:1, far inside one turn, so the
+same point is selected every time: **snapping quantizes the placement error away
+instead of adding to it.**
+
+### It matters more on the capstan joints than on these
+
+One rotor turn is the lattice spacing, so it scales with the reduction:
+
+| joint | reduction | lattice | worst-case snap |
+|---|---|---|---|
+| J1-J3 | 80:1 | 4.5° | **±2.25°** |
+| J4-J5 | 5:1 | **72°** | **±36°** |
+| J6 | 1:1 | 360° | ±180° |
+
+J4's `hard_stop_to_center` is 0.22 rev (79°).  An uncompensated snap of up to
+36° would centre the joint nearly half its offset away from centre and call
+that zero.  `homing.py` now reads both residuals back — it compensates the
+centring target with the one from the stop, and stamps the travel limits in the
+frame the second rezero produced.  **Neither had been measured on a capstan
+joint yet**; the correction is derived from the 80:1 measurement and the
+mechanism, so verify it on J4 when the capstan goes on.
+
+### Zero is not the mechanical centre, and cannot be made to be
+
+This is the part worth reading twice, because it survives every correction
+above.  The lattice's phase is set by the **physical rotor angle**, so the
+reported value at any given pose is fixed modulo one rotor turn.  Whichever
+lattice point you snap to, the joint's mechanical centre lands somewhere in
+`±half a turn` of the reported zero and no rezero can move it:
+
+| joint | zero-to-centre offset, worst case |
+|---|---|
+| J1-J3 | ±2.25° |
+| **J4-J5** | **±36°** |
+
+What *is* achievable, and what the code now guarantees, is that **every limit
+bounds the correct physical arc anyway** — the window is stamped in the same
+frame, so it is centred on the joint's real centre even though the number
+called zero is not.  The simulator asserts exactly this, to within the
+centring tolerance.
+
+The practical consequence on J4/J5: the reported travel is **asymmetric about
+zero** even though the joint's travel is symmetric about its centre.  A window
+of ±0.26 rev can come out as `[-0.36, +0.16]`.  That is correct, and it will
+look wrong to anyone who expects the numbers to be symmetric — hence this
+paragraph.
 
 ### Zero on every start, and how startup knows
 
@@ -1053,10 +1117,10 @@ number to use.
    `--max-torque 30` is J1's `design_torque` in joint Nm.
 5. **`ki` by ratio, not by value.**  Carry `ki/kp` — J2 ran 1.17; porting the
    raw `ki` onto a different `kp` is what gave J3 3.8% overshoot.
-6. **Survey** (`travel.py --id 1 survey`) — **currently blocked**, see §9's
-   note: `d rezero` cannot land on the mark, and `travel.py` refuses rather
-   than silently misplacing the frame.  Steps 1-5 do not depend on zero, so the
-   joint can be tuned first and surveyed once Finding 20 is fixed.
+6. **Survey** (`travel.py --id 1 survey`), which replaces `config.py`'s ±4.5°
+   placeholder and puts zero on a physical mark.  Zeroing will land up to 2.25°
+   off the mark and record where — that is the lattice of §9, not an error.
+   Paste the printed `JOINT_DEFS` block back into `config.py` afterwards.
 7. **`write`** — gains only.  The surveyed limits must never reach flash (§9).
 
 #### Breakaway, measured 2026-08-15 — the first valid figure on J1
@@ -1195,8 +1259,8 @@ Inside the 6′ budget.  Bus held 24.00 V throughout — §2's protection config
 and never tested in anger, same as J2 and J3.  Case 28 → 47 °C across a session
 that included three refused probes at up to 40 Nm and two full gate runs.
 
-**§4 steps 7-12 are complete.**  Step 13, the travel survey, is blocked on
-Finding 20 — see §9.
+**§4 steps 7-12 are complete.**  Step 13, the travel survey, is unblocked as of
+2026-08-15 (§9) and is the remaining work on this joint.
 
 #### What to expect that J2 and J3 did not show
 

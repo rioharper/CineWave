@@ -319,12 +319,28 @@ def test_travel_roundtrip_and_override(tmp="_travel_roundtrip.json"):
 def test_travel_zero_evidence():
     """matches_servopos() is what control.py uses to tell whether an axis was
     zeroed on this power cycle, so it has to be exact in both directions."""
-    entry = _travel()
-    low, high = entry.limits()
+    # A record that has been zeroed carries the lattice point zeroing landed
+    # on, and servopos is stamped in THAT frame — not in the mark's. See
+    # Finding 20: `d rezero 0` cannot put the mark at 0.
+    entry = _travel(zero_residual=-0.0037537)
+    low, high = entry.controller_limits()
+    mark_low, mark_high = entry.limits()
 
     assert calibration.matches_servopos(entry, low, high)
     # Float formatting through `conf set` must not read as disagreement.
     assert calibration.matches_servopos(entry, low + 1e-9, high - 1e-9)
+
+    # The mark-relative limits are the ones a reader would reach for first, and
+    # they are wrong by the residual — 1.35° here, which is 2.5x J1's entire
+    # accuracy budget and would put the firmware window off the travel.
+    assert not calibration.matches_servopos(entry, mark_low, mark_high)
+
+    # A survey that has never been zeroed has no frame to compare in, so it
+    # cannot be "carrying" anything. This is what makes control.py's preflight
+    # say "run zero" rather than compare against limits measured in a frame the
+    # controller is not standing in.
+    assert not calibration.matches_servopos(_travel(), low, high)
+    assert not calibration.matches_servopos(_travel(), mark_low, mark_high)
 
     # NaN — the state a controller is in after a power cycle, and the one that
     # means "this axis does not know where it is".

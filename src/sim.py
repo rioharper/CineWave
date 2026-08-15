@@ -410,8 +410,24 @@ class SimJoint:
             return None
         if parts[:2] == ["d", "rezero"]:
             value = float(parts[2]) if len(parts) > 2 else 0.0
-            # "the position I am at now reads as `value`"
-            self.offset = self.raw - value
+            # "the position I am at now reads as `value`" — but only to the
+            # nearest point the controller can represent.
+            #
+            # The rotor encoder is absolute within ONE ROTOR TURN and there is
+            # nothing on the output side, so the reported position is only
+            # knowable modulo that, and the rezero offset can only move in
+            # whole turns. `d rezero 0` therefore lands up to half a turn from
+            # zero — 2.25 deg at 80:1 — and it is repeatable, because the
+            # lattice's phase is set by the physical rotor angle.
+            #
+            # Modelled here because the exact version of this made every travel
+            # and zero test pass against a device that cannot do what they
+            # assumed: travel.py's "rezero did not take" check would have
+            # refused every geared joint on the arm (Finding 20). A simulator
+            # that cannot refuse the way the firmware refuses is not exercising
+            # the code that handles refusal.
+            turn = abs(self._ratio) or 1.0
+            self.offset = round((self.raw - value) / turn) * turn
             self.velocity = 0.0
         elif parts[:2] == ["d", "stop"]:
             self.stop()
@@ -461,7 +477,11 @@ class SimJoint:
             entry = calibration.for_motor(self.motor_id)
             if entry is None:
                 return "nan"
-            low, high = entry.limits()
+            # The frame the controller reports in, not the mark's — zeroing
+            # snaps to a one-rotor-turn lattice and cannot put the mark at 0
+            # (Finding 20). A simulated controller answers with what a real one
+            # would be carrying after `travel.py zero`.
+            low, high = entry.controller_limits()
             return f"{low if key.endswith('min') else high}"
         return "0"
 

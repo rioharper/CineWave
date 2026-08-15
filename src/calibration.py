@@ -80,8 +80,45 @@ class JointTravel:
     gear_ratio: float         # the reduction the survey was taken through
     surveyed_at: str          # ISO-8601 date, for the record and for `show`
     notes: str = ""
+    # What the controller actually reported at the mark after `d rezero 0`.
+    # None until the joint has been zeroed once; see zero_residual below.
+    zero_residual: Optional[float] = None
 
     # ── Derived ──────────────────────────────────────────────────────────
+
+    def rotor_turn(self) -> float:
+        """One rotor revolution, in JOINT rev.  The grid zero can land on.
+
+        The mj5208's encoder is absolute within one rotor turn and there is
+        nothing on the output side, so the controller knows the output angle
+        only modulo this.  `d rezero X` therefore cannot put the reported
+        position at X — it snaps to the nearest achievable value, which is on a
+        lattice of this spacing.
+
+        Measured on J1 2026-08-15: requests of 0.000 and −0.005 both landed on
+        −0.0037537, requests of 0.005 and 0.010 both on +0.0087280, and the two
+        are **0.0124817 apart against a predicted 1/80 = 0.0125**.  See
+        Finding 20.
+        """
+        return 1.0 / self.gear_ratio if self.gear_ratio else 1.0
+
+    def controller_limits(self) -> tuple[float, float]:
+        """limits(), moved into the frame the controller actually ends up in.
+
+        limits() is measured from the MARK.  Zeroing puts the mark at
+        `zero_residual` rather than at 0, because that is the nearest thing to
+        zero the controller can represent.  Everything that compares against a
+        *reported* position — the firmware window, the software clamp, the
+        preflight — has to be in the controller's frame or none of them agree
+        with each other.
+
+        Before the joint has ever been zeroed there is no residual to apply and
+        the mark-relative numbers are the best available; the preflight refuses
+        to drive such a joint anyway, so nothing acts on them.
+        """
+        low, high = self.limits()
+        shift = self.zero_residual or 0.0
+        return (low + shift, high + shift)
 
     def limits(self) -> tuple[float, float]:
         """The commandable range: measured travel, pulled in by `margin`.
@@ -132,6 +169,7 @@ class JointTravel:
             "gear_ratio": self.gear_ratio,
             "surveyed_at": self.surveyed_at,
             "notes": self.notes,
+            "zero_residual": self.zero_residual,
         }
 
     @classmethod
@@ -147,6 +185,8 @@ class JointTravel:
                 gear_ratio=float(raw.get("gear_ratio", 1.0)),
                 surveyed_at=str(raw.get("surveyed_at", "")),
                 notes=str(raw.get("notes", "")),
+                zero_residual=(None if raw.get("zero_residual") is None
+                               else float(raw["zero_residual"])),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise CalibrationError(f"unreadable travel record {raw!r}: {exc}")
@@ -179,6 +219,19 @@ class JointTravel:
             raise CalibrationError(
                 f"{what}: margin {self.margin} rev consumes the whole "
                 f"{self.measured_span():.5f} rev of measured travel")
+        # The residual is bounded by geometry: zero snaps to the nearest point
+        # on a one-rotor-turn lattice, so it can never be more than half a turn
+        # from the mark. A record claiming otherwise was not produced by
+        # zeroing against this joint (Finding 20).
+        if self.zero_residual is not None:
+            half_turn = self.rotor_turn() / 2.0
+            if abs(self.zero_residual) > half_turn + 1e-9:
+                raise CalibrationError(
+                    f"{what}: zero_residual {self.zero_residual:+.6f} rev is "
+                    f"more than half a rotor turn ({half_turn:.6f}) from the "
+                    f"mark. Zero snaps to the nearest achievable point on that "
+                    f"lattice, so a larger residual means this record and this "
+                    f"joint's gear_ratio ({self.gear_ratio:g}) disagree.")
         if not self.zero_mark.strip():
             raise CalibrationError(
                 f"{what}: no zero_mark. A travel limit is measured from a pose, "
@@ -340,6 +393,12 @@ def matches_servopos(entry: JointTravel, position_min: Optional[float],
     """
     if position_min is None or position_max is None:
         return False
-    low, high = entry.limits()
+    # A record with no residual has never been zeroed, so there is nothing it
+    # could be carrying — and saying so here is what makes the preflight tell
+    # the operator to run `zero` rather than silently comparing against limits
+    # measured in a frame the controller is not in.
+    if entry.zero_residual is None:
+        return False
+    low, high = entry.controller_limits()
     return (abs(position_min - low) <= LIMIT_TOLERANCE
             and abs(position_max - high) <= LIMIT_TOLERANCE)

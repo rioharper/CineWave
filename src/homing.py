@@ -208,6 +208,21 @@ async def home_joint(
     state = HomingState.IDLE
     stall_start_time: Optional[float] = None
     home_start_time: Optional[float] = None
+    # `d rezero 0` does not leave the controller reading 0. The rotor encoder is
+    # absolute within one rotor turn and nothing sits on the output, so the
+    # reachable positions form a lattice one rotor turn apart and the rezero
+    # snaps to the nearest point on it (Finding 20, measured on J1 at 80:1).
+    #
+    # It matters far MORE here than on the harmonic-drive joints. One rotor turn
+    # is 4.5 deg at 80:1 and 72 deg at J4's 5:1, so the snap can be up to 36 deg
+    # -- against a hard_stop_to_center of 0.22 rev (79 deg). Uncorrected, the
+    # joint centres 36 deg from centre and calls it zero.
+    #
+    # Both residuals are read back and compensated: the centring target is
+    # measured in the frame rezero actually produced, and the travel limits are
+    # stamped in the frame the second rezero produced.
+    stop_residual = 0.0
+    center_residual = 0.0
 
     log(f"Starting homing (ID={config.motor_id}, "
         f"offset={config.hard_stop_to_center} rev)")
@@ -334,16 +349,21 @@ async def home_joint(
             await asyncio.sleep(0.05)
 
             result = await controller.query()
-            new_pos = result.values.get(moteus.Register.POSITION, 0)
-            log(f"Position after rezero: {new_pos:.4f} rev")
+            stop_residual = result.values.get(moteus.Register.POSITION, 0)
+            log(f"Position after rezero: {stop_residual:.4f} rev")
+            if abs(stop_residual) > 1e-6:
+                log(f"  rezero snapped {stop_residual * 360:+.2f}deg from the "
+                    f"stop -- centring target compensated to "
+                    f"{config.hard_stop_to_center + stop_residual:.4f} rev")
 
             state = HomingState.CENTERING
             log(f"Phase 2: Centering (+{config.hard_stop_to_center} rev)...")
 
         # ── CENTERING ──
         elif state == HomingState.CENTERING:
+            center_target = config.hard_stop_to_center + stop_residual
             result = await controller.set_position(
-                position=config.hard_stop_to_center,
+                position=center_target,
                 velocity=0.0,
                 velocity_limit=config.centering_velocity_limit,
                 accel_limit=config.centering_accel_limit,
@@ -356,9 +376,9 @@ async def home_joint(
 
             if verbose and int(elapsed / 0.5) != int((elapsed - config.loop_period) / 0.5):
                 log(f"  CENTERING: pos={pos:+7.3f}  vel={vel:+6.3f}  "
-                    f"(target={config.hard_stop_to_center})")
+                    f"(target={center_target})")
 
-            error = abs(pos - config.hard_stop_to_center)
+            error = abs(pos - center_target)
             if error < config.centering_tolerance and abs(vel) < config.centering_settle_velocity:
                 log(f"Arrived at center: pos={pos:.3f} rev")
 
@@ -367,6 +387,11 @@ async def home_joint(
                 await asyncio.sleep(0.05)
                 await console.command(b"d rezero 0\n")
                 await asyncio.sleep(0.05)
+                result = await controller.query()
+                center_residual = result.values.get(moteus.Register.POSITION, 0)
+                if abs(center_residual) > 1e-6:
+                    log(f"  centre reads {center_residual * 360:+.2f}deg after "
+                        f"rezero -- travel limits stamped in that frame")
 
                 state = HomingState.COMPLETE
 
@@ -377,7 +402,11 @@ async def home_joint(
             # "no limit on this side".
             for register, limit in (("position_min", config.position_min),
                                     ("position_max", config.position_max)):
-                value = "NaN" if limit is None else f"{limit}"
+                # Shifted into the frame the rezero produced, so the firmware
+                # window bounds the travel rather than sitting up to half a
+                # rotor turn off it.
+                value = ("NaN" if limit is None
+                         else f"{limit + center_residual}")
                 await console.command(
                     f"conf set servopos.{register} {value}\n".encode())
                 await asyncio.sleep(0.02)

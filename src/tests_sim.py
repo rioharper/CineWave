@@ -41,7 +41,7 @@ from config import (
     joint_def,
     position_range,
 )
-from control import control_loop
+from control import _build_homing_config, control_loop
 from keyframes import EaseType, Keyframe
 from models import InputMode, SharedState
 
@@ -167,20 +167,61 @@ def test_startup_and_homing():
 
         assert "Ready" in rig.state.get_status(), rig.state.get_status()
 
-        # A homed joint is zeroed at its center, and its virtual hard stop
+        # A homed joint is PARKED at its mechanical center, and its hard stop
         # sits hard_stop_to_center revs away — the real geometry.
+        #
+        # What it is not, and cannot be, is *reporting* 0 there. `d rezero`
+        # snaps to a lattice one rotor turn apart (Finding 20), which is 72° on
+        # a 5:1 capstan, so the nearest representable point to the center can be
+        # half a turn — 36° — away from it. That is the hardware's, not a bug,
+        # and the only correct response is to know the offset and shift the
+        # limits by it, which homing.py does.
+        #
+        # So these assert the geometry rather than the labelling: where the
+        # joint physically IS, and that the stop sits the right distance below
+        # wherever the center ended up reading.
         for jdef in JOINT_DEFS:
             if not jdef.get("needs_homing"):
                 continue
             motor_id = jdef["motor_id"]
-            assert abs(rig.joint(motor_id).actual_rev) < 0.1 * span(motor_id), \
-                jdef["label"]
             stop = sim.joint(motor_id)
-            reported_stop = stop.hard_stop - stop.offset
-            expected = -jdef["hard_stop_to_center"]
-            assert abs(reported_stop - expected) < 0.1 * span(motor_id), (
-                f"{jdef['label']}: hard stop at {reported_stop:+.3f}, "
-                f"expected {expected:+.3f}")
+            half_turn = 0.5 / jdef["gear_ratio"]
+
+            true_center = stop.hard_stop + jdef["hard_stop_to_center"]
+
+            # Reported zero is a lattice point NEAR the mechanical center, not
+            # on it. The loop parks the joint at reported zero, so it sits up
+            # to half a rotor turn off center and there is no way to do better
+            # — the lattice's phase is set by the physical rotor angle.
+            assert abs(stop.raw - true_center) <= half_turn + 1e-6, (
+                f"{jdef['label']}: parked at raw {stop.raw:+.4f}, which is "
+                f"further than one half rotor turn ({half_turn:.4f}) from the "
+                f"mechanical center {true_center:+.4f} — the centering move "
+                f"did not compensate the rezero snap at the stop")
+
+            # THIS is the safety-relevant invariant, and it holds exactly: the
+            # firmware window, mapped back through the offset, has to bound the
+            # joint's real travel about its real center. Getting this wrong
+            # points a correct-looking limit at the wrong part of the machine,
+            # which is the same shape of failure as §3's gear ratio and §9's
+            # un-zeroed survey.
+            # ...to within the centering tolerance, because the limits are
+            # stamped about wherever the centering move actually stopped rather
+            # than about the ideal center. That is pre-existing behaviour and
+            # it is bounded by the thing that bounds the centering move.
+            slack = _build_homing_config(jdef).centering_tolerance + 1e-6
+            for register, declared in (("position_min", jdef["position_min"]),
+                                       ("position_max", jdef["position_max"])):
+                reported_limit = float(stop.conf_get(f"servopos.{register}"))
+                raw_limit = reported_limit + stop.offset
+                assert abs(raw_limit - (true_center + declared)) < slack, (
+                    f"{jdef['label']}: servopos.{register} is "
+                    f"{reported_limit:+.4f}, which is raw {raw_limit:+.4f} — "
+                    f"but the joint's real limit is {true_center + declared:+.4f} "
+                    f"(center {true_center:+.4f} {declared:+.4f}). The window "
+                    f"bounds the wrong arc by "
+                    f"{raw_limit - true_center - declared:+.4f} rev, more than "
+                    f"the {slack:.4f} the centering tolerance allows")
 
 
 def test_slider_tracking_and_slew_limit():
@@ -455,11 +496,23 @@ def test_travel_zero_gates_startup():
     """A surveyed joint that has not been zeroed since power-up stops the
     control loop, and a zeroed one is not quietly rezeroed out from under."""
     motor_id = MANUAL_HOME_MOTOR_ID          # J3: handled first, in phase 0
+    gear_ratio = joint_def(motor_id)["gear_ratio"]
+    # Where travel.py would have left the joint standing on its mark, and the
+    # lattice point `d rezero 0` snaps to from there — 1/80 rev apart, so this
+    # is 0.0025 rev (0.9°) off the mark and there is nothing to be done about
+    # it (Finding 20). A record without a residual has never been zeroed and
+    # cannot pass the preflight, which is the FIRST half of this test.
+    turn = 1.0 / gear_ratio
+    raw_at_mark = 0.01
+    residual = raw_at_mark - round(raw_at_mark / turn) * turn
+    assert abs(residual) > 1e-9, "pick a pose that is not already on the lattice"
+
     entry = JointTravel(
         motor_id=motor_id, label=joint_def(motor_id)["label"],
         zero_mark="test fixture: scribed line on the elbow housing",
         measured_min=-0.02, measured_max=0.08, margin=0.005,
-        gear_ratio=joint_def(motor_id)["gear_ratio"], surveyed_at="2026-08-15")
+        gear_ratio=gear_ratio, surveyed_at="2026-08-15",
+        zero_residual=residual)
     calibration.use({motor_id: entry})
     try:
         # ── Not zeroed: servopos is what a power cycle leaves behind ──
@@ -475,8 +528,16 @@ def test_travel_zero_gates_startup():
         # ── Zeroed: the simulator reports the surveyed limits, as a
         # controller carrying them in RAM would ──
         rig = Rig()
-        # Somewhere other than zero, so a rezero would be unmissable.
-        sim.joint(motor_id).raw = 0.01
+        # Park on the mark and zero there, as travel.py would have before the
+        # loop was ever started. That leaves a non-zero offset, so a rezero at
+        # startup would be unmissable.
+        sim.joint(motor_id).raw = raw_at_mark
+        sim.joint(motor_id).console("d rezero 0")
+        zeroed_offset = sim.joint(motor_id).offset
+        assert abs(zeroed_offset) > 1e-9, "the fixture did not establish a zero"
+        assert abs(sim.joint(motor_id).position - residual) < 1e-12, (
+            "the simulated zeroing did not land on the lattice point the "
+            "record was built from")
         with rig:
             wait_until(lambda: motor_id in rig.state.get_joint_snapshot(),
                        10.0, "the control loop to register its joints")
@@ -487,7 +548,7 @@ def test_travel_zero_gates_startup():
             # THE check: `d rezero` moves the simulator's offset, and moving it
             # here would take zero off the operator's witness mark and put it
             # wherever the arm happened to be standing.
-            assert sim.joint(motor_id).offset == 0.0, (
+            assert sim.joint(motor_id).offset == zeroed_offset, (
                 f"J{motor_id} was rezeroed at startup, discarding the zero "
                 f"travel.py established on the mark")
     finally:
@@ -515,13 +576,23 @@ _ZERO_MARK = "test fixture: scribed line on the housing, aligned with the seam"
 
 
 def _surveyed_travel(motor_id: int, measured_min: float, measured_max: float,
-                     margin: float = 0.005) -> JointTravel:
-    """The record `travel.py survey` would have written for this joint."""
+                     margin: float = 0.005,
+                     zero_residual: float = 0.0) -> JointTravel:
+    """The record `travel.py survey` would have written for this joint.
+
+    zero_residual defaults to 0.0 rather than None because these fixtures stand
+    for a joint that HAS been zeroed — a record without one has never been, and
+    control.py's travel preflight refuses to drive it, which is a different
+    scenario (test_travel_zero_gates_startup covers it). 0.0 is also exactly
+    what the simulator produces: its joints start at raw 0, which is on the
+    lattice, so `d rezero 0` lands on it exactly.
+    """
     jdef = joint_def(motor_id)
     return JointTravel(
         motor_id=motor_id, label=jdef["label"], zero_mark=_ZERO_MARK,
         measured_min=measured_min, measured_max=measured_max, margin=margin,
-        gear_ratio=jdef["gear_ratio"], surveyed_at="2026-08-15")
+        gear_ratio=jdef["gear_ratio"], surveyed_at="2026-08-15",
+        zero_residual=zero_residual)
 
 
 @contextlib.contextmanager
@@ -723,6 +794,128 @@ def test_servopos_guards_under_the_software_clamp():
         assert landed >= low - 1e-6, (
             f"a raw command past position_min put J1 at {landed:+.5f}; "
             f"servopos should have held it at {low:+.5f}")
+
+
+def test_apply_zero_records_the_lattice_point_and_demands_it_back():
+    """travel.py's zeroing, which is where the residual is established.
+
+    The old check asked "did rezero return 0", which the firmware can only
+    answer by luck and which refused every geared joint on the arm. The new one
+    asks whether zeroing reached the SAME lattice point the survey did — a
+    different point means the arm is a whole rotor turn from the pose the
+    travel was measured from, which is exactly what zeroing exists to catch and
+    what nothing else on a stopless joint can see.
+    """
+    import os
+
+    saved_path = calibration._path
+    tmp = "_tests_sim_apply_zero.json"
+    calibration.set_path(tmp)
+    try:
+        sim.reset()
+        joint = sim.joint(1)
+        turn = 1.0 / joint_def(1)["gear_ratio"]
+        joint.raw = 4.0 * turn + turn / 3.0        # deliberately off-lattice
+
+        controller = moteus.Controller(id=1)
+        stream = moteus.Stream(controller)
+        entry = _surveyed_travel(1, -0.070, 0.080, zero_residual=None)
+
+        zeroed = asyncio.run(travel._apply_zero(controller, stream, entry))
+
+        assert zeroed.zero_residual is not None, "the residual was not recorded"
+        assert abs(zeroed.zero_residual) <= turn / 2.0 + 1e-9
+        assert abs(zeroed.zero_residual - joint.position) < 1e-12
+
+        # servopos is stamped in the controller's frame, not the mark's.
+        low, high = zeroed.controller_limits()
+        assert abs(float(joint.conf["servopos.position_min"]) - low) < 1e-12
+        assert abs(float(joint.conf["servopos.position_max"]) - high) < 1e-12
+        assert abs(low - zeroed.limits()[0]) > 1e-9, (
+            "this joint's residual is zero, so the test cannot tell the two "
+            "frames apart — pick a different pose")
+
+        # Zeroing again on the same mark reaches the same point and is accepted.
+        asyncio.run(travel._apply_zero(controller, stream, zeroed))
+
+        # A WHOLE rotor turn off shifts the pose and the lattice point
+        # together, so the residual is identical and this is blind to it. That
+        # is not a gap in the check — the rotor encoder is absolute only within
+        # one turn, which is the same fact that creates the lattice, so nothing
+        # on the bus can see it. Asserted so the limit stays documented.
+        joint.raw += turn
+        asyncio.run(travel._apply_zero(controller, stream, zeroed))
+
+        # Sub-turn misplacement is what it does catch, and it tracks 1:1 — so
+        # this is a check on the operator's parking to AT_MARK_TOLERANCE
+        # (0.18°), far finer than "did rezero return 0" could ever express.
+        joint.raw += turn / 4.0
+        try:
+            asyncio.run(travel._apply_zero(controller, stream, zeroed))
+        except RuntimeError as exc:
+            assert "not on the mark" in str(exc), exc
+        else:
+            raise AssertionError(
+                f"parking {turn / 4.0 * 360:.2f} deg off the mark was "
+                "accepted, so the travel record describes a pose the arm is "
+                "not standing in")
+    finally:
+        calibration.set_path(saved_path)
+        calibration.reload()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def test_zero_snaps_to_a_rotor_turn_lattice_and_everything_follows():
+    """`d rezero 0` cannot put the mark at 0, and the whole stack has to agree
+    about where it did put it (Finding 20).
+
+    The rotor encoder is absolute within one rotor turn and nothing sits on the
+    output, so the reachable positions are a lattice 1/N joint rev apart — 4.5°
+    at 80:1. Zeroing snaps to the nearest point. That is not an error to
+    tolerate; it is the reference the joint has, and the firmware window, the
+    software clamp and the preflight must all be expressed in it or they bound
+    different parts of the machine.
+    """
+    sim.reset()
+    joint = sim.joint(1)
+    turn = 1.0 / joint_def(1)["gear_ratio"]
+
+    # Park the joint a third of a rotor turn off the lattice and zero there.
+    joint.raw = 3.5 * turn + turn / 3.0
+    joint.console("d rezero 0")
+    residual = joint.position
+
+    assert abs(residual) <= turn / 2.0 + 1e-9, (
+        f"rezero landed {residual:.6f} rev from the mark, more than the "
+        f"{turn / 2.0:.6f} half-turn that snapping can produce")
+    assert abs(residual) > 1e-6, (
+        "this test is pointless if the pose happened to be on the lattice")
+    # Snapping quantizes the operator's placement error away rather than adding
+    # to it: the same physical pose always selects the same lattice point.
+    joint.console("d rezero 0")
+    assert abs(joint.position - residual) < 1e-12, "rezero was not repeatable"
+
+    # Everything downstream now has to be in the frame that produced.
+    entry = _surveyed_travel(1, -0.070, 0.080, zero_residual=residual)
+    mark_low, mark_high = entry.limits()
+    ctrl_low, ctrl_high = entry.controller_limits()
+
+    assert abs((ctrl_low - mark_low) - residual) < 1e-12
+    assert abs((ctrl_high - mark_high) - residual) < 1e-12
+
+    with surveyed(entry):
+        assert _pair_close(position_range(joint_def(1)), (ctrl_low, ctrl_high)), (
+            "position_range returned mark-relative limits, so the software "
+            "clamp bounds a different arc than the firmware window does")
+        assert calibration.matches_servopos(entry, ctrl_low, ctrl_high)
+        assert not calibration.matches_servopos(entry, mark_low, mark_high), (
+            "the preflight accepted mark-relative limits, which is the exact "
+            "half-rotor-turn misplacement this record exists to prevent")
+
+
+def _pair_close(got, want, tolerance=1e-9):
+    return all(abs(a - b) < tolerance for a, b in zip(got, want))
 
 
 # ─── tune.py's excursion cap ─────────────────────────────────────────────────

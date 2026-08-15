@@ -149,28 +149,6 @@ JOINT_DEFS = [
         "slew_rate": 0.025,       # gravity-loaded, don't let slider outrun motor
         "needs_homing": False,
     },
-    {
-        "label": "J4 · Yaw",
-        "motor_id": 4,
-        "design_torque": 4.5,     # Nm at the joint (2.2 Nm static x 2.0)
-        "gear_ratio": 5.0,        # capstan stage → asks 0.90 Nm of the rotor
-        "position_min": -0.26,    # joint rev (±93.6°)
-        "position_max": 0.26,
-        "velocity_limit": 0.8,    # joint rev/s
-        "accel_limit": 1.6,       # joint rev/s²
-        "slew_rate": 0.8,         # joint rev/s
-        # Required whenever needs_homing is True — re-measure after any
-        # capstan re-tension:  python3 homing.py --id 4 --measure
-        "hard_stop_to_center": 0.22,     # joint rev
-        "homing_velocity": -0.1,         # joint rev/s; sign = toward the stop
-        # 3.0 Nm at the joint, under the 4.5 Nm design torque and above the
-        # 2.2 Nm static hold. It asks 0.60 Nm of the rotor, well inside the
-        # motor's 1.7 Nm peak. RE-VALIDATE ON HARDWARE: too low and friction
-        # stops the seek before the joint reaches the stop.
-        "homing_max_torque": 3.0,        # joint Nm
-        "stall_torque_threshold": 2.0,   # joint Nm — must stay below the drive torque
-        "needs_homing": True,
-    },
 ]
 
 # ─── A note on J1/J2/J3 travel ───────────────────────────────────────────────
@@ -216,8 +194,39 @@ JOINT_DEFS = [
 # hard stop and its hard_stop_to_center is a guess, so measure it first:
 #     python3 homing.py --id 5 --measure
 # A wrong value there drives the wrist into its stop and calls that center.
+#
+# J4 MOVED HERE 2026-08-15, having been an active joint. It is commissioned
+# through §4 step 6 — calibrated, magnet re-seated and verified, direction
+# correct — but its capstan is not fitted, so its controller still carries
+# rotor_to_output_ratio 1.0 against the 0.2 this file declares. control.py's
+# gear-ratio preflight refuses to command ANY joint while one disagrees, which
+# is the intended behaviour and which made the whole arm uncommandable for the
+# sake of an axis that has no transmission on it. Move it back after §4 steps
+# 7-12, starting with the capstan.
 
 STAGED_JOINT_DEFS = [
+    {
+        "label": "J4 · Yaw",
+        "motor_id": 4,
+        "design_torque": 4.5,     # Nm at the joint (2.2 Nm static x 2.0)
+        "gear_ratio": 5.0,        # capstan stage → asks 0.90 Nm of the rotor
+        "position_min": -0.26,    # joint rev (±93.6°)
+        "position_max": 0.26,
+        "velocity_limit": 0.8,    # joint rev/s
+        "accel_limit": 1.6,       # joint rev/s²
+        "slew_rate": 0.8,         # joint rev/s
+        # Required whenever needs_homing is True — re-measure after any
+        # capstan re-tension:  python3 homing.py --id 4 --measure
+        "hard_stop_to_center": 0.22,     # joint rev
+        "homing_velocity": -0.1,         # joint rev/s; sign = toward the stop
+        # 3.0 Nm at the joint, under the 4.5 Nm design torque and above the
+        # 2.2 Nm static hold. It asks 0.60 Nm of the rotor, well inside the
+        # motor's 1.7 Nm peak. RE-VALIDATE ON HARDWARE: too low and friction
+        # stops the seek before the joint reaches the stop.
+        "homing_max_torque": 3.0,        # joint Nm
+        "stall_torque_threshold": 2.0,   # joint Nm — must stay below the drive torque
+        "needs_homing": True,
+    },
     {
         "label": "J5 · Pitch",
         "motor_id": 5,
@@ -324,10 +333,18 @@ def position_range(jdef: dict) -> tuple[float, float]:
     arm and confirmed.  The declared value stays the reviewable record and is
     still what an unsurveyed joint gets; travel_disagreement() is what makes
     the two drifting apart audible instead of silent.
+
+    The survey's numbers are relative to the ZERO MARK, and zeroing cannot put
+    the mark at 0 — `d rezero` snaps to the nearest point on a one-rotor-turn
+    lattice, 4.5 deg apart at 80:1 (Finding 20).  So what comes back here is
+    controller_limits(): the same measurement, moved into the frame the
+    controller actually reports in.  Everything downstream of this function
+    compares against a reported position, so the alternative is a software
+    clamp and a firmware window that disagree by up to half a rotor turn.
     """
     entry = calibration.for_motor(jdef["motor_id"])
     if entry is not None:
-        return entry.limits()
+        return entry.controller_limits()
     return declared_position_range(jdef)
 
 
