@@ -112,9 +112,22 @@ JOINT_DEFS = [
         "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
         "position_min": -0.0125,  # joint rev (±4.5°)
         "position_max": 0.0125,
-        "velocity_limit": 0.25,   # joint rev/s = 90°/s
+        # LOWERED 2026-08-15 from 0.25 (90°/s) for the travel survey. 90°/s is
+        # 10x J2's and 5x J3's on the joint that carries the whole arm, and it
+        # interacts badly with travel.py's lead clamp: LEAD_SECONDS 0.4 x 0.25
+        # lets the commanded target run 36° ahead of the joint, which is more
+        # than J1's whole travel. 0.025 matches J2, the other 80:1
+        # gravity-loaded joint.
+        #
+        # REVISIT once the survey has measured the real travel — that number is
+        # what should set this, and until it exists any value here is a guess.
+        "velocity_limit": 0.025,  # joint rev/s = 9°/s
         "accel_limit": 0.5,       # joint rev/s²
-        "slew_rate": 0.05,        # joint rev/s
+        # Lowered with it. A slew_rate above velocity_limit lets the commanded
+        # target outrun the joint it is commanding, which is the gap travel.py's
+        # lead clamp exists to close and which J2 (0.01875 against 0.025) and J3
+        # (0.025 against 0.05) both avoid by construction.
+        "slew_rate": 0.01875,     # joint rev/s — same as J2, same reduction
         "needs_homing": False,
     },
     {
