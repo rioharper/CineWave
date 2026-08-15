@@ -292,11 +292,43 @@ class _Excursion:
     """
 
     def __init__(self, budget_rev: float, anchor: float, source: str,
-                 deg_per_rev: float = 360.0):
+                 deg_per_rev: float = 360.0, stream=None, fingerprint=None):
         self.budget = abs(budget_rev)
         self.anchor = anchor
         self.source = source
         self.deg_per_rev = deg_per_rev
+        # Everything above compares raw reported positions, which is only a
+        # displacement while the controller keeps the same frame.  See
+        # _rebooted.
+        self.stream = stream
+        self.fingerprint = fingerprint
+
+    async def _rebooted(self) -> str | None:
+        """Did the controller restart under us?  Returns what changed, or None.
+
+        The guard subtracts two reported positions, and a reported position
+        means nothing across a power cycle: the reference resets to an
+        arbitrary value AND every RAM `conf set` reverts to flash, so
+        `rotor_to_output_ratio` can go back to 1.0 and change the FRAME as
+        well.  Both happened on J1 2026-08-15 when a CAN cable carrying power
+        came loose mid-probe, and the guard reported the joint had moved
+        **138.99 deg** on an axis with 20 deg of travel (Finding 22).
+
+        It stopped, which is right.  What it said was wrong, and "the joint has
+        moved further than you said it may -- look at the machine" is an
+        expensive thing to be told about a joint that did not move.
+
+        Only read on violation, so this costs nothing on the happy path.
+        """
+        if self.stream is None or self.fingerprint is None:
+            return None
+        try:
+            now = await _config_fingerprint(self.stream)
+        except Exception:
+            return None       # cannot tell; fall through to the honest report
+        if now == self.fingerprint:
+            return None
+        return f"{self.fingerprint} -> {now}"
 
     def deg(self, rev: float) -> float:
         """Reported rev -> degrees at the joint."""
@@ -320,6 +352,17 @@ class _Excursion:
         if abs(moved) <= self.budget:
             return
         await controller.set_stop()
+        changed = await self._rebooted()
+        if changed:
+            raise RuntimeError(
+                f"CONTROLLER REBOOTED during {what}. Its staged config reverted "
+                f"to flash ({changed}), so everything this session put in RAM "
+                f"is gone and the position reference restarted somewhere new. "
+                f"The {self.deg(moved):+.2f} deg 'excursion' that tripped this "
+                f"is that frame change, NOT the joint moving -- check the pose "
+                f"before believing it went anywhere. Most likely cause is power "
+                f"to the controller, not the CAN data lines: a bus fault stops "
+                f"the motor but does not clear RAM. Re-stage and re-run.")
         raise RuntimeError(
             f"EXCURSION: {what} walked the joint {self.deg(moved):+.2f} deg "
             f"from where this stage started, past the "
@@ -348,8 +391,21 @@ class _Excursion:
             "room.")
 
 
-def _excursion(args, controller_position: float, ratio: float,
-               reduction: float | None) -> _Excursion | None:
+async def _config_fingerprint(stream) -> tuple:
+    """Enough live config to notice the controller restarting.
+
+    A power cycle reverts every RAM `conf set`, so any value this session
+    staged is a witness to it.  These three are the ones every stage touches.
+    """
+    return tuple([
+        await _read_conf(stream, "motor_position.rotor_to_output_ratio"),
+        await _read_conf(stream, "servopos.position_min"),
+        await _read_conf(stream, "servopos.position_max"),
+    ])
+
+
+async def _excursion(args, stream, controller_position: float, ratio: float,
+                     reduction: float | None) -> _Excursion | None:
     """Build the cap for this stage, or None where one is meaningless.
 
     Resolution order, and the reasoning for each:
@@ -400,7 +456,8 @@ def _excursion(args, controller_position: float, ratio: float,
     if ratio == 1.0 and reduction:
         budget_rev *= reduction
         deg_per_rev /= reduction
-    return _Excursion(budget_rev, controller_position, source, deg_per_rev)
+    return _Excursion(budget_rev, controller_position, source, deg_per_rev,
+                      stream, await _config_fingerprint(stream))
 
 
 def _query_resolution() -> moteus.QueryResolution:
@@ -718,7 +775,7 @@ async def cmd_check(controller, stream, args) -> dict:
                 "both frames.")
 
     frame = _Frame(ratio)
-    excursion = _excursion(args, position, ratio, reduction)
+    excursion = await _excursion(args, stream, position, ratio, reduction)
 
     # Gate 2 -- direction.  Sustained rotation, not a breakaway transient: a
     # binding drive can recoil either way on release, so only a held velocity
@@ -1273,8 +1330,8 @@ async def cmd_sweep(controller, stream, args) -> dict:
     # Anchored where the sweep starts rather than reusing the gate's, so the
     # budget is not already part-spent by the probes that just ran.
     state = await controller.query()
-    excursion = _excursion(args, state.values[R.POSITION],
-                           gate["ratio"], gate.get("reduction"))
+    excursion = await _excursion(args, stream, state.values[R.POSITION],
+                                 gate["ratio"], gate.get("reduction"))
 
     points = [(kp_scale, kd_scale)
               for kp_scale in args.kp_scales
@@ -1426,8 +1483,8 @@ async def cmd_ki(controller, stream, args) -> dict:
     # Alternating repeats keep this stage near where it started, but a ki that
     # winds up drives past the target rather than to it, and an ilimit sized
     # against a breakaway that has since risen can hold it there. Cap it.
-    excursion = _excursion(args, state.values[R.POSITION], ratio,
-                           None if ratio == 1.0 else 1.0 / ratio)
+    excursion = await _excursion(args, stream, state.values[R.POSITION], ratio,
+                                 None if ratio == 1.0 else 1.0 / ratio)
     print(f"=== ki === kp {kp} kd {kd}, step +/-{args.amplitude} output rev, "
           f"{args.repeats} repeats, ceiling {args.max_torque} Nm")
     print(f"position {state.values[R.POSITION]:+.6f}   "

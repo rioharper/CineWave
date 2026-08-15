@@ -1072,6 +1072,70 @@ whether it asked the question the same way the successful one would have.
 
 ---
 
+## Finding 22 — The safety guard stopped correctly and blamed the wrong thing
+
+A CAN cable carrying power to J1 came loose mid-sweep.  The excursion guard fired:
+
+```
+STOPPED: EXCURSION: breakaway probe -1 walked the joint +138.99 deg from where
+this stage started, past the 7.00 deg budget. Stopped. This is the guard
+working -- the joint has moved further than you said it may, so treat the pose
+as unknown and look at the machine before commanding it again.
+```
+
+**J1 has about 20° of travel.  It cannot move 139°.**  Reconstructing it:
+
+| | value |
+|---|---|
+| anchor, in output rev at ratio 0.0125 | −0.0084 |
+| position after the controller came back, ratio reverted to 1.0 | +0.377701 |
+| difference × 360 | **+139.00°** — against the guard's +138.99 |
+
+The arm never moved.  The controller **rebooted**, and a reboot does two things at once
+that the guard cannot see:
+
+- the position reference restarts at an arbitrary value
+- every RAM `conf set` reverts to flash, so `rotor_to_output_ratio` went back to **1.0**
+  and the reported frame changed from output rev to rotor rev under a guard that was
+  still subtracting one from the other
+
+Confirmed afterwards: `kp` back to 4.0 from the staged 25600, `kd` 0.05 from 320,
+`servopos` back to ±1.0 from NaN.  Nothing had been flashed all session, so the joint was
+returned exactly to its pre-session state — which is §6's rule working as designed rather
+than a loss.
+
+### The distinction that matters operationally
+
+**A CAN fault and a power loss are not the same event and do not need the same response.**
+Losing the data lines stops the motor on its watchdog and leaves RAM intact — reconnect
+and carry on.  Losing power reverts everything staged, so the whole session's setup has to
+be re-applied before any reading means anything.  The guard reported the second as if it
+were a large uncommanded movement, which is the most alarming and most expensive of the
+three readings it could have given.
+
+### The fix
+
+The guard now takes a fingerprint of the live config when it is built — ratio and both
+`servopos` bounds — and re-reads it **only when a violation fires**, so the happy path
+costs nothing.  A fingerprint that changed means the controller restarted, and it says so
+instead of claiming the joint moved.
+
+### The bus recovered on its own, and that is worth recording too
+
+`can0` came back **ERROR-PASSIVE with tx error counter 150**.  No intervention was needed:
+`restart-ms 1000` plus ordinary traffic decayed it to 130, then to **ERROR-ACTIVE with tx
+0 rx 0**, and 200 consecutive queries returned **p50 0.59 ms / p99 1.07 ms** — better than
+§0's 0.85 / 1.36 ms baseline for this channel.  A yanked cable leaves no lasting mark on
+this bus; check the counters rather than assuming it does.
+
+**Takeaway:** a guard that trips is making a claim, and the claim can be wrong even when
+the stop is right. Failing safe is the easy half. The hard half is that the operator acts
+on the *message*, so a guard should establish which of its possible causes actually
+occurred before naming one — especially when the alternatives lead to very different
+next actions.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -1154,6 +1218,17 @@ whether it asked the question the same way the successful one would have.
 | 2026-08-15 | Elastic region gives 5.8e4 Nm/rad against the HD-25's published 5.7e4 — the drive is healthy, not binding |
 | 2026-08-15 | Direction gate now ramps in 8 dwelling steps before holding; `_breakaway` always did |
 | 2026-08-15 | J1 `design_torque` raised 30 → 60 Nm: friction alone was 30-35, so the old budget could not move the joint |
+| 2026-08-15 | Full gate passed on J1: breakaway **24-32 Nm at the joint, uniform to 1.33x** across six probes, direction correct |
+| 2026-08-15 | Sweep step sized from the measurement: at kp 25600 only a 0.0015 rev step keeps the gain inside §4b's band |
+| 2026-08-15 | **CAN cable carrying power came loose mid-sweep** — controller rebooted, all RAM config reverted to flash |
+| 2026-08-15 | Excursion guard reported a **139° movement** on a 20° joint; it was the frame change, not motion (Finding 22) |
+| 2026-08-15 | Guard now fingerprints live config and reports a reboot as a reboot |
+| 2026-08-15 | `can0` recovered unaided: ERROR-PASSIVE tx 150 → ERROR-ACTIVE tx 0, 200/200 queries at p50 0.59 ms |
+| 2026-08-15 | J1 sweep: 9/9 points moved, none saturated, 0% overshoot throughout; `sse x kp` gave **25.9 Nm** against a 20.8-31.6 probe |
+| 2026-08-15 | Stiction varies **1.5x inside 7°** of J1's travel — site 1 is 30% freer than either neighbour, both directions agreeing to 8% |
+| 2026-08-15 | J1 `ki 30000` at `ki/kp` 1.17 overshot **0.71%** where J2 at the identical ratio overshot 0% — the ratio ports approximately, not exactly |
+| 2026-08-15 | **J1 tuned: kp 25600 / kd 320 / ki 25000 / ilimit 45 → 1.91′ resting, 0.00% overshoot**, written to flash |
+| 2026-08-15 | **J1 complete through §4 step 12.** J1-J3 all now await only the travel survey, which Finding 20 blocks |
 
 ---
 

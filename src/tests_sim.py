@@ -907,14 +907,19 @@ def test_tune_excursion_budget_comes_from_config_by_default():
     expected_deg = ((high - low) / 2.0) * 360.0
 
     # Geared: the controller reports joint rev, so the budget converts 1:1.
-    budget = tune._excursion(tune_args(), 0.0, ratio=1.0 / 80.0, reduction=80.0)
+    def build(args, ratio, reduction):
+        controller = moteus.Controller(id=TUNE_MOTOR_ID)
+        return asyncio.run(tune._excursion(args, moteus.Stream(controller), 0.0,
+                                           ratio, reduction))
+
+    budget = build(tune_args(), 1.0 / 80.0, 80.0)
     assert abs(budget.deg(budget.budget) - expected_deg) < 1e-9, (
         f"default budget {budget.deg(budget.budget):.3f} deg is not half of "
         f"J1's declared travel ({expected_deg:.3f} deg)")
 
     # Bare: the controller reports ROTOR rev, so the same physical angle is 80x
     # the number — and must still print as the same angle at the joint.
-    bare_frame = tune._excursion(tune_args(), 0.0, ratio=1.0, reduction=80.0)
+    bare_frame = build(tune_args(), 1.0, 80.0)
     assert abs(bare_frame.budget - budget.budget * 80.0) < 1e-9, (
         "the budget did not convert into the rotor frame, so it would bound "
         "the wrong quantity before `ratio` has run")
@@ -923,8 +928,8 @@ def test_tune_excursion_budget_comes_from_config_by_default():
         "the joint, so the flag and the error message disagree on units")
 
     # The two escape hatches.
-    assert tune._excursion(tune_args(max_excursion=0), 0.0, 0.0125, 80.0) is None
-    assert tune._excursion(tune_args(bare=True), 0.0, 1.0, 80.0) is None
+    assert build(tune_args(max_excursion=0), 0.0125, 80.0) is None
+    assert build(tune_args(bare=True), 1.0, 80.0) is None
 
 
 if __name__ == "__main__":

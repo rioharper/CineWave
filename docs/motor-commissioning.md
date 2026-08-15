@@ -2,11 +2,11 @@
 
 Derived from bringing up **J1 · Base** (motor id 1, mj5208 + moteus r4.11 + HD-25 II
 80:1) on 2026-08-14.  Everything here was measured on real hardware unless marked
-*inferred*.  **J2 and J3 are complete through §4** — bare-motor stage, drive attached,
-breakaway measured and PID tuned.  **J1 has its HD-25 II and the rest of the arm on it**
-and is at §4 step 7, which makes it the first joint to be commissioned against a real
-travel limit rather than a free flange — see §4c, which exists because of it.  **J4 is
-complete through §4 step 6** and
+*inferred*.  **J1, J2 and J3 are complete through §4 steps 0-12** — bare-motor stage,
+drive attached, breakaway measured and PID tuned.  J1 was tuned **with the rest of the arm
+on it**, which makes it the first joint commissioned against a real travel limit rather
+than a free flange; §4c exists because of it.  Step 13, the travel survey, is blocked on
+Finding 20 for all three.  **J4 is complete through §4 step 6** and
 ready for its capstan — its magnet was found bonded but misaligned (Finding 17), re-seated,
 and now carries the cleanest offset table on the machine.  J5–J6 follow the same sequence.
 
@@ -1095,6 +1095,108 @@ of** useful torque.  60 Nm asks 0.750 Nm of the rotor — 44% of the mj5208's
 
 This is worth checking on every axis as it is loaded: **a design torque that
 does not clear the joint's own friction is not a budget, it is a stall.**
+
+#### The sweep, sized from the measurement instead of copied from J2
+
+§4b's usable band is `breakaway/A < kp < max_torque/A`, and it is a constraint
+on the **step size** as much as on the gain.  J2's sweep returned no usable
+point because the gain it eventually chose sat outside the band its own step
+size created — which is visible in arithmetic before running anything:
+
+| step | usable kp band | J2's kp 25600 |
+|---|---|---|
+| 0.002 rev (what J2 used) | 16 000 – 25 000 | **outside — saturates** |
+| **0.0015 rev** | **21 333 – 33 333** | **inside** |
+
+At 0.0015 rev all nine points moved and **none saturated** (peak torque
+33.5-45.4 Nm against a 50 Nm ceiling).  **Compute the band before choosing an
+amplitude**; it costs nothing and it is the difference between nine data points
+and none.
+
+Every point returned **0% overshoot** and none settled, at 18-24 arcmin of
+resting error — which is not instability but §4b's friction deadband, and the
+sweep says so rather than reporting nine failures:
+
+```
+implied friction torque (median sse x kp): 25.9 Nm
+```
+
+**That is the cross-check that matters.**  25.9 Nm inferred from the gains sits
+inside the 20.8-31.6 Nm measured by direct probe, and direct-and-inferred
+agreeing is what says the position reference is sound (§4b).
+
+#### Stiction varies 1.5x inside 7 degrees of travel
+
+The six probes split cleanly by site, not by direction:
+
+| site | + | − |
+|---|---|---|
+| 0 | 0.370 | 0.390 |
+| **1** | **0.260** | **0.270** |
+| 2 | 0.365 | 0.395 |
+
+Site 1 is ~30% freer than either neighbour, and the two directions at each site
+agree to within 8%.  §5 records stiction varying with output angle — J1 read
+16 Nm at one position and would not move 40° away — and this is the same effect
+inside a **±3.5°** window.  It is the reason a single probe is not a
+measurement, and it is why the excursion-capped spread (1.33x and 1.52x across
+two runs) is still worth gating on even though it cannot see the revolution.
+
+#### Integral action, and a refinement to "carry ki/kp, not ki"
+
+Fixed `kp 25600 / kd 320`, 0.0015 rev step, four alternating repeats each:
+
+| `ki` | `ilimit` | `ki/kp` | resting | overshoot |
+|---|---|---|---|---|
+| 0 | 0 | 0 | 18.80′ | 0.00% |
+| 10 000 | 45 | 0.39 | 8.67′ | 0.00% |
+| 15 000 | 45 | 0.59 | 5.79′ | 0.00% |
+| 20 000 | 45 | 0.78 | 2.98′ | 0.00% |
+| **25 000** | **45** | **0.98** | **1.91′** | **0.00%** |
+| 30 000 | 45 | 1.17 | 0.33′ | 0.71% |
+
+`ki 25000` was chosen over the better-reading 30000 on J2's stated policy:
+overshoot on a camera axis shows up directly in frame, and 1.91′ is already 3x
+inside the budget.  J2 made the identical trade — it rejected `ki 100000` at
+0.31′/0.7% for `ki 30000` at 0.68′/0%.
+
+**`ki/kp` ports better than `ki`, but it is not exact either.**  J3 established
+the rule after `ki 30000` gave J2 0% overshoot at a ratio of 1.17 and gave J3
+3.8% at 2.34.  J1 now runs the *same* `kp 25600` as J2, so the same `ki 30000`
+is the *same* ratio 1.17 — and it overshoots 0.71% where J2 overshot 0%.  The
+ratio moved the answer into the right neighbourhood and did not land on it.
+
+The plants differ in the term neither number carries: J1 is the base axis with
+the whole arm's rotational inertia on it, J2's was a bare output flange.
+**Treat `ki/kp` as the quantity to carry ACROSS and still walk the last step
+locally** — three extra points cost 40 seconds here and moved overshoot from
+0.71% to zero.
+
+`ilimit 45` clears the 32 Nm worst-case breakaway with 1.4x margin, against the
+1.6x J2's 35 gave over its 21.6.  J2 found 35 / 50 / 70 indistinguishable once
+above breakaway, so this is a threshold that has been cleared, not a value that
+was tuned.
+
+#### Final state, written to flash 2026-08-15
+
+```
+rotor_to_output_ratio 0.0125    servopos [-0.025, +0.025] output rev (BENCH, ±9°)
+kp 25600   kd 320   ki 25000   ilimit 45
+max_voltage 30     max_velocity 50     phase_invert 1
+breakaway 0.260-0.400 Nm rotor = 20.8-32.0 Nm at the joint (two runs)
+design_torque raised 30 → 60 Nm
+```
+
+| step | resting error | overshoot |
+|---|---|---|
+| ±0.0015 rev (0.54°) | **1.91′** (1.75-2.08) | **0.0%** |
+
+Inside the 6′ budget.  Bus held 24.00 V throughout — §2's protection configured
+and never tested in anger, same as J2 and J3.  Case 28 → 47 °C across a session
+that included three refused probes at up to 40 Nm and two full gate runs.
+
+**§4 steps 7-12 are complete.**  Step 13, the travel survey, is blocked on
+Finding 20 — see §9.
 
 #### What to expect that J2 and J3 did not show
 
