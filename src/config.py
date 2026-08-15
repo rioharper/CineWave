@@ -95,8 +95,21 @@ JOINT_DEFS = [
     {
         "label": "J1 · Base",
         "motor_id": 1,
-        "design_torque": 30.0,    # Nm at the joint (15 Nm static x 2.0)
-        "gear_ratio": 80.0,       # HD-25 II → asks 0.375 Nm of the rotor
+        # RAISED 2026-08-15 from 30.0, after measuring the joint with the arm
+        # on it. Breakaway is 30-35 Nm (0.375-0.438 at the rotor), so the old
+        # 30.0 did not clear the joint's own friction and the joint could not
+        # be driven at all inside its declared budget -- see §4b and the J1
+        # section of docs/motor-commissioning.md.
+        #
+        # 30 Nm was 15 Nm static x 2.0, which budgeted for the load and not for
+        # the transmission. Friction is a cost the design number has to carry
+        # ON TOP of useful torque, and on a base yaw axis it is the dominant
+        # term because gravity contributes almost nothing about a vertical
+        # axis. 60 Nm asks 0.75 Nm of the rotor, 44% of the mj5208's 1.7 Nm
+        # peak, and leaves a usable gain window of about 1.9x against
+        # breakaway -- close to the 2.2x J2 tuned in.
+        "design_torque": 60.0,    # Nm at the joint (30 Nm friction + 30 useful)
+        "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
         "position_min": -0.0125,  # joint rev (±4.5°)
         "position_max": 0.0125,
         "velocity_limit": 0.25,   # joint rev/s = 90°/s

@@ -1000,6 +1000,78 @@ because those are exactly the ones software is written to ignore.
 
 ---
 
+## Finding 21 — The step probe failed at a higher torque than the ramp succeeded at
+
+J1, with the HD-25 II and the whole arm on it, refused three direction probes:
+
+| commanded | at the joint | current | motion |
+|---|---|---|---|
+| 0.300 Nm rotor | 24 Nm | 10.45 A | +0.000 / −0.002 rotor rev |
+| 0.375 | 30 Nm | 13.05 A | +0.001 / −0.005 |
+| **0.500** | **40 Nm** | 17.41 A | +0.001 / −0.006 |
+
+`check` called it binding.  Commanded torque divided by current gives **0.0287 Nm/A on
+all three**, so the controller was delivering exactly what it was asked for and
+commutation was healthy — the fault, if any, was mechanical.
+
+A dwelling ramp to the same torques then broke the joint away at **35 Nm**, in both
+directions:
+
+| rotor Nm | joint Nm | deflection, − | deflection, + |
+|---|---|---|---|
+| 0.250 | 20 | −0.0083° | +0.0022° |
+| 0.312 | 25 | −0.0167° | +0.0068° |
+| 0.375 | 30 | **−0.4316°** | +0.0292° |
+| 0.438 | 35 | −1.489° (stopped) | **+1.446°** (stopped) |
+
+**A step to 40 Nm from rest did not move the joint; a ramp that dwelled its way up moved
+it at 35.**  The step failed at a torque 14% higher than the ramp succeeded at.
+
+### Why
+
+Stiction relaxes under sustained, progressively increasing load, and once creep begins it
+runs away.  Arriving at the same torque in one jump does not get there — the joint winds
+up elastically, the deflection stops rising, and 3 s later the probe reports no motion.
+The ramp had ~6 s of accumulated load behind it when it reached the same figure.
+
+### The drive was fine, and the elastic region proves it
+
+Below breakaway the numbers are a clean stiffness curve.  From 10 to 25 Nm the joint
+deflects 0.0148°, i.e. **~1000 Nm/deg = 5.8 × 10⁴ Nm/rad**, against a published HD-25
+torsional stiffness of order 5.7 × 10⁴ Nm/rad.  That is the drive winding up exactly as a
+healthy one should, and it is a much stronger statement than "it eventually moved".
+
+Breakaway itself corroborates: **0.375-0.438 Nm at the rotor against J2's 0.260-0.320 on a
+bare flange** — the same drive, 1.4× higher with an arm's bearing load added.  Nothing here
+is out of family.
+
+### The gate ordering hid the measurement it exists to protect
+
+`_breakaway` already ramps, in 0.005 Nm steps with a 0.3 s dwell.  It would have found
+this on the first run.  It never got the chance, because §4's ordering puts the direction
+gate first — deliberately, since a breakaway measured through an inverted loop is
+meaningless — and the direction gate stepped.
+
+So the sequencing that exists to keep the breakaway number honest is what prevented the
+breakaway from being measured at all.  The gate now ramps too, coarsely (8 steps over 6 s),
+then holds at full torque for the sustained-rotation reading §7 requires.  The hold is what
+gets averaged; the ramp exists to make the joint move, not to be measured.
+
+### What it cost, and what caught it
+
+Three probes and an escalation from 24 to 40 Nm — 33% over what was then J1's declared
+design torque — on the strength of a verdict that said "the transmission is binding" when
+the honest reading was "this probe cannot distinguish a low ceiling from an obstruction".
+That wording is now fixed too: the direction gate says both possibilities and says to rule
+out the cheap one first, which is what the breakaway hunt below it has always said.
+
+**Takeaway:** a threshold test reports the threshold *and the path taken to it*. Two probes
+that agree on the destination and differ on the approach are not the same measurement, and
+on anything with stiction the approach is the larger term. When a probe says "no", ask
+whether it asked the question the same way the successful one would have.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -1076,6 +1148,12 @@ because those are exactly the ones software is written to ignore.
 | 2026-08-15 | Grid confirmed at 0.0124817 output rev spacing, nearest-point selection, bit-repeatable |
 | 2026-08-15 | `travel.py`'s "rezero did not take" check would abort every geared joint; §9's zero scheme needs the residual recorded |
 | 2026-08-15 | `sim.py`'s exact rezero is why no test caught it — the simulator cannot refuse the way the firmware does |
+| 2026-08-15 | J1 direction gate refused at 24, 30 and **40 Nm** at the joint; Kt identical (0.0287 Nm/A) across all three |
+| 2026-08-15 | Dwelling ramp broke J1 away at **35 Nm**, both directions — the step failed 14% above where the ramp worked (Finding 21) |
+| 2026-08-15 | **J1 breakaway 0.375-0.438 Nm rotor = 30-35 Nm at the joint**, against J2's 0.260-0.320 bare — 1.4x, in family |
+| 2026-08-15 | Elastic region gives 5.8e4 Nm/rad against the HD-25's published 5.7e4 — the drive is healthy, not binding |
+| 2026-08-15 | Direction gate now ramps in 8 dwelling steps before holding; `_breakaway` always did |
+| 2026-08-15 | J1 `design_torque` raised 30 → 60 Nm: friction alone was 30-35, so the old budget could not move the joint |
 
 ---
 

@@ -532,6 +532,34 @@ between runs of different length.
 `tune.py` now gates on the ratio only above `COGGING_FLOOR_NM_ROTOR`, and on absolute
 spread below it.  **Expect this path on J4/J5** — 5:1 capstans will read freer still.
 
+### Ramp to a probe torque; do not step to it
+
+Measured on J1 2026-08-15 with the arm attached.  A **step** to 40 Nm at the
+joint, held 3 s from rest, produced no motion at all.  A **ramp** that dwelled
+its way up in 8 steps broke the same joint away at **35 Nm** — the step failed
+at a torque 14% higher than the ramp succeeded at, in both directions.
+
+Stiction relaxes under sustained, progressively increasing load, and once creep
+starts it runs away.  Arriving at the same torque in one jump does not get
+there: the joint winds up elastically, the deflection stops rising, and the
+probe reports zero motion on a perfectly healthy drive.
+
+`_breakaway` has always ramped.  The **direction gate** used to step, and it
+runs first — so on a joint like this the gate could never be passed and the
+ramp it was protecting was never reached.  It ramps now (8 steps over 6 s) and
+then holds at full torque for the sustained-rotation reading §7 requires.
+
+The corollary is a diagnostic: **if a step probe refuses and a ramp to the same
+torque moves the joint, that difference is stiction, not obstruction.**  An
+obstruction does not care how you approached it.
+
+**The elastic region is a measurement, not a failed probe.**  Below breakaway
+the deflection-vs-torque curve gives the drive's torsional stiffness, and that
+number can be checked against the datasheet.  J1 returned **5.8 x 10^4 Nm/rad**
+against a published HD-25 figure of order 5.7 x 10^4 — which said the drive was
+healthy before anything had broken away at all.  A joint that will not move is
+still telling you something; log position against torque and read it.
+
 **Check the fault register before believing any open-loop reading.**  See §7 — a
 faulted controller reads as infinite stiction.
 
@@ -1030,6 +1058,43 @@ number to use.
    than silently misplacing the frame.  Steps 1-5 do not depend on zero, so the
    joint can be tuned first and surveyed once Finding 20 is fixed.
 7. **`write`** — gains only.  The surveyed limits must never reach flash (§9).
+
+#### Breakaway, measured 2026-08-15 — the first valid figure on J1
+
+Every earlier J1 breakaway number went through the uncoupled magnet of §8 and is
+void.  This one is taken through a verified reference, with the arm attached:
+
+| | J1, arm attached | J2, bare flange |
+|---|---|---|
+| at the rotor | **0.375-0.438 Nm** | 0.260-0.320 Nm |
+| at the joint x80 | **30-35 Nm** | 20.8-25.6 Nm |
+| symmetric? | yes, within one ramp step | 1.19x across 3 sites |
+
+1.4x J2's, which is what adding an arm's bearing load to the same HD-25 II
+should look like.  **The drive is not binding**, and the elastic region says so
+independently: 10 → 25 Nm deflects the joint 0.0148°, i.e. **5.8 x 10^4 Nm/rad**
+against a published HD-25 stiffness of order 5.7 x 10^4.
+
+Finding it took three refused step probes at 24, 30 and 40 Nm, and a ramp that
+broke the joint away at 35 — see §5's new subsection, which is the durable
+lesson.
+
+#### The consequence: `design_torque` was raised 30 → 60 Nm
+
+§4b requires `maximum_torque` to clear breakaway or the joint does not move at
+all.  J1's declared 30 Nm did not clear its own 30-35 Nm of friction, so the
+joint could not be driven inside its own budget and the usable gain window
+`max_torque / breakaway` was **below 1.0** — against the 2.2x that already
+returned no usable point on J2.
+
+30 Nm was 15 Nm static x 2.0, which budgeted for the load and not for the
+transmission.  On a base yaw axis gravity contributes almost nothing about a
+vertical axis, so friction is the dominant term and has to be carried **on top
+of** useful torque.  60 Nm asks 0.750 Nm of the rotor — 44% of the mj5208's
+1.7 Nm peak — and restores a ~1.9x window.
+
+This is worth checking on every axis as it is loaded: **a design torque that
+does not clear the joint's own friction is not a budget, it is a stall.**
 
 #### What to expect that J2 and J3 did not show
 

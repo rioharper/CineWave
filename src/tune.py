@@ -151,6 +151,21 @@ REST_TIMEOUT = 10.0           # s before giving up on it ever stopping
 # rev into 0.025 output rev, so this costs nothing and bounds the speed.
 GEARED_STOP_AFTER_REV = 2.0
 
+# The direction gate steps straight to its probe torque and holds.  On J1 with
+# the arm attached that failed to move the joint at 40 Nm, while a ramp that
+# dwelled its way up broke it away at 35 -- the step failed at a torque 14%
+# HIGHER than the ramp succeeded at (Finding 21).  Stiction relaxes under
+# sustained, progressively increasing load and creep then runs away; arriving
+# at the same torque in one jump does not get there.
+#
+# `_breakaway` below already ramps, so it would have found this.  The gate runs
+# first, though, so a joint like that never reaches it -- the ordering that
+# exists to keep a breakaway number honest was also what hid the breakaway.
+# So the gate ramps too, coarsely: fine enough to creep, short enough that two
+# probes do not dominate the session.
+GATE_RAMP_SECONDS = 6.0
+GATE_RAMP_STEPS = 8
+
 MODE_FAULT = 1
 # Reported in the fault register but not a fault: torque is being limited to
 # hold servo.max_velocity.
@@ -455,7 +470,8 @@ async def _wait_for_rest(controller, frame: _Frame) -> float:
 
 async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
                      stop_after_rev: float | None = None,
-                     excursion: _Excursion | None = None):
+                     excursion: _Excursion | None = None,
+                     ramp_seconds: float = 0.0):
     """Hold a feedforward torque with no position or velocity feedback.
 
     kp_scale=0 and kd_scale=0 remove the loop entirely, so what comes back is
@@ -476,14 +492,25 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
     state = await controller.query()
     start = state.values[R.POSITION]
     velocities, currents = [], []
+    at_full = []
     limited = False
     last = start
-    deadline = time.monotonic() + seconds
+    began = time.monotonic()
+    deadline = began + ramp_seconds + seconds
     while time.monotonic() < deadline:
+        # Walk up in GATE_RAMP_STEPS discrete levels rather than smoothly: the
+        # joint has to DWELL at each one for stiction to relax, which a
+        # continuous ramp it can track elastically does not achieve.
+        elapsed = time.monotonic() - began
+        if ramp_seconds and elapsed < ramp_seconds:
+            level = math.ceil((elapsed / ramp_seconds) * GATE_RAMP_STEPS)
+            commanded = torque * max(level, 1) / GATE_RAMP_STEPS
+        else:
+            commanded = torque
         state = await controller.set_position(
             position=math.nan, velocity=0.0,
             kp_scale=0.0, kd_scale=0.0,
-            feedforward_torque=frame.torque(torque),
+            feedforward_torque=frame.torque(commanded),
             maximum_torque=frame.torque(abs(torque) + 0.05),
             query=True)
         await _guard(state, f"open loop {torque:+.3f} Nm rotor")
@@ -494,6 +521,9 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
             limited = True
         velocities.append(state.values[R.VELOCITY])
         currents.append(abs(state.values[R.Q_CURRENT]))
+        if commanded == torque:
+            at_full.append((state.values[R.VELOCITY],
+                            abs(state.values[R.Q_CURRENT])))
         last = state.values[R.POSITION]
         if (stop_after_rev is not None
                 and abs(frame.to_rotor_rev(last - start)) >= stop_after_rev):
@@ -502,13 +532,22 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
     await controller.set_stop()
     # Leave the rotor at rest for whatever probes next, not just for this one.
     await _wait_for_rest(controller, frame)
+    # Report the hold, not the ramp.  Averaging the climb in would understate
+    # both velocity and current by whatever fraction of the probe was spent
+    # below full torque -- and the ramp exists to make the joint move, not to
+    # be measured.  A probe that broke away mid-ramp and hit `stop_after_rev`
+    # never reaches full torque, and then everything it did collect is the
+    # measurement.
+    measured = at_full or [(v, c) for v, c in zip(velocities, currents)]
     return {
         "torque": torque,
         "net_rev": frame.to_rotor_rev(last - start),
         "mean_velocity": frame.to_rotor_rev(
-            sum(velocities) / len(velocities)) if velocities else 0.0,
-        "mean_current": sum(currents) / len(currents) if currents else 0.0,
+            sum(v for v, _ in measured) / len(measured)) if measured else 0.0,
+        "mean_current": (sum(c for _, c in measured) / len(measured)
+                         if measured else 0.0),
         "velocity_limited": limited,
+        "broke_away_during_ramp": bool(ramp_seconds) and not at_full,
     }
 
 
@@ -705,12 +744,21 @@ async def cmd_check(controller, stream, args) -> dict:
                 "transmission goes on.")
         print(f"  probe capped at {stop_after:.4f} rotor rev "
               f"= {stop_after * 360.0 / (reduction or 1.0):.2f} deg at the joint")
+    # A bare rotor breaks away instantly and has nothing to creep against, so
+    # it keeps the step probe.  Through a transmission the torque is ramped in
+    # dwelling steps -- see GATE_RAMP_SECONDS and Finding 21.
+    ramp = 0.0 if bare else GATE_RAMP_SECONDS
+    if ramp:
+        print(f"  ramping to {probe_torque:.3f} Nm at the rotor over {ramp:.0f} s "
+              f"in {GATE_RAMP_STEPS} steps, then holding {probe_seconds:.0f} s")
     forward = await _open_loop(controller, probe_torque, probe_seconds, frame,
-                               stop_after, excursion)
+                               stop_after, excursion, ramp)
     reverse = await _open_loop(controller, -probe_torque, probe_seconds, frame,
-                               stop_after, excursion)
+                               stop_after, excursion, ramp)
     for result in (forward, reverse):
         note = "  [max_velocity limited]" if result["velocity_limited"] else ""
+        if result.get("broke_away_during_ramp"):
+            note += "  [broke away during the ramp, below full torque]"
         print(f"  {result['torque']:+.3f} Nm -> net {result['net_rev']:+7.3f} rev, "
               f"mean vel {result['mean_velocity']:+6.3f} rev/s, "
               f"|q| {result['mean_current']:5.2f} A{note}")
@@ -728,15 +776,38 @@ async def cmd_check(controller, stream, args) -> dict:
     reverse_ok = _verdict(reverse, -1)
 
     if forward_ok is None and reverse_ok is None:
-        # Current flowing with no motion means the torque is real but the
-        # output is stuck; no current means commutation is not producing any.
+        # Current flowing with no motion means the torque is real and the
+        # output did not move under it; no current means commutation is not
+        # producing any.  Those are different faults and the current separates
+        # them (§7) -- but "the torque was real" is NOT "the joint is stuck".
+        #
+        # The breakaway hunt below has always said this properly and this gate
+        # did not: a probe torque under the joint's breakaway produces exactly
+        # this reading on a perfectly healthy drive, and it is the cheap
+        # possibility, so it goes first.  Measured on J1 2026-08-15 with the
+        # arm attached -- 24 Nm at the joint, symmetric current, zero motion,
+        # and the tool called it binding.  The drive was fine; the probe was
+        # 24 Nm against a breakaway that a bare J2 already put at 21-26.
         current = max(forward["mean_current"], reverse["mean_current"])
+        at_joint = probe_torque * (reduction or 1.0)
+        if current > 1.0:
+            raise RuntimeError(
+                f"neither direction moved at {probe_torque} Nm at the rotor "
+                f"= {at_joint:.1f} Nm at the joint (|q| {current:.2f} A). "
+                f"Current is flowing, so the torque is real and commutation is "
+                f"working -- but that leaves TWO possibilities and this probe "
+                f"cannot separate them:\n"
+                f"  (1) the probe is under the joint's breakaway. Raise "
+                f"--probe-torque and re-run. Check it against what the joint "
+                f"has to carry: a bare HD-25 II broke away at 21-26 Nm on J2, "
+                f"and a loaded one is higher.\n"
+                f"  (2) the transmission is genuinely obstructed.\n"
+                f"Rule out (1) first -- it costs one command, and (2) costs a "
+                f"teardown (§5, §7).")
         raise RuntimeError(
-            f"neither direction broke away at {probe_torque} Nm "
-            f"(|q| {current:.2f} A). "
-            + ("Current is flowing, so the torque is real -- the transmission is "
-               "binding." if current > 1.0 else
-               "No current -- check the fault register and commutation."))
+            f"neither direction moved at {probe_torque} Nm at the rotor and "
+            f"|q| is only {current:.2f} A -- no torque is reaching the motor. "
+            f"Check the fault register and commutation, not the transmission.")
 
     if forward_ok is False or reverse_ok is False:
         culprit = forward if forward_ok is False else reverse
@@ -1504,6 +1575,24 @@ async def main() -> None:
                              "config.py (surveyed where a survey exists). 0 "
                              "disables the cap, which is what a joint that can "
                              "spin freely wants; --bare is exempt already")
+    # Top level, like --probe-max and for the same reason: `sweep` runs this
+    # gate, so a limit only `check` accepts is a limit `sweep` cannot clear.
+    #
+    # The default is a placeholder and says so when it fires.  It is a
+    # datasheet-shaped number -- harmonic-drive no-load starting torque, quoted
+    # at the INPUT -- and that describes a BARE drive.  Once an arm is bolted
+    # to the output the probe measures the drive's preload plus the joint's
+    # bearings, which no drive datasheet covers.  J1 loaded reads 0.300-0.400
+    # against J2's 0.260-0.320 bare, and the honest acceptance test on a loaded
+    # joint is the uniformity gate above, not this magnitude.
+    parser.add_argument("--max-breakaway", type=float,
+                        default=BREAKAWAY_LIMIT_NM_INPUT,
+                        help="Nm at the ROTOR that breakaway may not exceed. "
+                             f"Default {BREAKAWAY_LIMIT_NM_INPUT} is a "
+                             "PLACEHOLDER for a bare drive's no-load starting "
+                             "torque. A joint carrying a load will exceed it "
+                             "legitimately — raise it and lean on the "
+                             "uniformity gate instead")
     parser.add_argument("--probe-seconds", type=float, default=None,
                         help="how long to hold each direction probe (s); "
                              f"defaults to 2.0 geared, {BARE_PROBE_SECONDS} "
@@ -1548,10 +1637,6 @@ async def main() -> None:
     p_check.add_argument("--reduction", type=float, default=None,
                          help="N in N:1. Required when rotor_to_output_ratio is "
                               "still 1.0, so breakaway is reported in both frames")
-    p_check.add_argument("--max-breakaway", type=float,
-                         default=BREAKAWAY_LIMIT_NM_INPUT,
-                         help="Nm at the ROTOR. Placeholder default -- use the "
-                              "drive's no-load starting torque")
 
     p_ratio = sub.add_parser("ratio", help="set rotor_to_output_ratio + servopos")
     p_ratio.add_argument("--reduction", type=float, required=True,
