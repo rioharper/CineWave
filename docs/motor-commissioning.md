@@ -2,8 +2,10 @@
 
 Derived from bringing up **J1 · Base** (motor id 1, mj5208 + moteus r4.11 + HD-25 II
 80:1) on 2026-08-14.  Everything here was measured on real hardware unless marked
-*inferred*.  J1 is the only axis commissioned so far; J2–J6 should follow the same
-sequence.
+*inferred*.  **J2 is the first joint taken all the way through §4** — bare-motor stage,
+HD-25 II attached, breakaway measured and PID tuned to 0.68 arcmin.  J1 is complete
+through the bare-motor stage only and still needs its drive refitted and validated.
+J3–J6 should follow the same sequence.
 
 ---
 
@@ -184,6 +186,10 @@ file must be converted to joint units or the two will stack (J1's `position_min/
 
 ## 4. Order of operations, per joint
 
+0. **Confirm `rotor_to_output_ratio` is 1.0 before anything else.**  A controller
+   that arrives with the ratio already set makes every bare-motor reading come
+   back in output units, and the failures are silent rather than loud — see the
+   note below.  J2 shipped with `0.0125` already on it.
 1. Motor **bare** — nothing attached to the shaft
 2. Verify the encoder tracks the rotor: `python3 src/tune.py --id N encoder` (§8).
    Before calibration — calibration cannot detect a reference that moves, and
@@ -191,6 +197,8 @@ file must be converted to joint units or the two will stack (J1's `position_min/
 3. `moteus_tool --target N --calibrate`
 4. Compare the new offset table against the previous `moteus-cal-*.log`.  A large
    near-constant shift on a motor that has not been apart means the magnet moved (§8).
+   With no previous log for that controller, **run the calibration twice and diff the
+   two runs** — that is the same evidence and does not need history (§8, J2).
 5. Verify direction open-loop: `+torque → +position` — `tune.py --id N check --bare`
 6. `conf set servo.max_voltage 30`, `servo.max_velocity 50`
 7. Attach the transmission
@@ -199,6 +207,22 @@ file must be converted to joint units or the two will stack (J1's `position_min/
 10. Re-run `tune.py --id N check` — breakaway must be under ~4 Nm at the output
 11. Rescale PID by N², tune from there — `tune.py --id N sweep`
 12. `conf write`
+
+### A leftover gear ratio makes the encoder test lie
+
+Step 0 exists because `tune.py encoder` reads `Register.POSITION` and passes on
+0.5 rev of span.  `POSITION` is in whatever frame the controller is currently
+using, so with `rotor_to_output_ratio` still at `0.0125` a full hand turn of the
+rotor reports **0.0125 rev** — and the test throws `ENCODER NOT TRACKING`, which
+is §8's magnet-slip verdict, on a perfectly healthy motor.
+
+J2 arrived with the ratio already set and would have failed this way.  The
+failure is indistinguishable from the real thing by its output alone, and the
+real thing is expensive to act on (disassemble the motor, re-bond the magnet,
+wait for cure).  **Read the ratio back before believing an encoder failure.**
+
+The same frame applies to the probe torques and to `servopos`, so this is worth
+checking once at the top rather than per-command.
 
 ---
 
@@ -528,3 +552,196 @@ trusted before it was verified: that the HD-25 was binding (it was never implica
 that the encoder read *backwards* and wanted `motor_position.sources.0.sign -1` (it does
 not read backwards; it barely reads at all, and that change would have buried the fault
 under a second wrong assumption).  Hence the new step 2 in §4.
+
+---
+
+## J2 state as of writing
+
+### 2026-08-15, bare-motor stage complete — clean, no faults found
+
+**J2 · Shoulder** (motor id 2, controller uuid `ACsAHFQwUBEgOTNO`, mj5208 + moteus
+r4.11, HD-25 II 80:1 **not yet attached**).  §4 steps 0-6 done and written to flash.
+The magnet was bonded before this session, so §8 was a verification rather than a
+repair, and it passed on every measure.
+
+| | J2 | J1 for comparison |
+|---|---|---|
+| encoder hand-turn span | **1.866 rev (671.8°)**, largest step 0.0071 rev | 0.18° unbonded → passed after bonding |
+| shift between two bare calibrations | **+0.0003 rad elec (0.00° mech)** | −2.1514 before bond, +0.0373 after |
+| scatter (sd) about that shift | **0.0115** | 0.147 before, 0.044 after |
+| direction | **+0.100 Nm → +5.07 rev/s, −0.100 Nm → −5.28 rev/s** | +0.10 Nm → 5.1 rev/s after bond |
+| q current, both directions | 2.93 A, symmetric | — |
+
+Three consecutive bare calibrations, each diffed against the last, all returned a
+constant shift far *smaller* than the per-index scatter (0.0003 and −0.0014 rad against
+sd ≈ 0.011).  §8's discriminator is the ratio of the two, and at ~0.03 there is no
+rigid-body displacement left to find.
+
+Live values: `Kv 317.56`, `resistance 0.0511`, `fit_metric 15.81`, `poles 14`,
+`phase_invert 0` (J1's is `1` — not a fault, just a different winding order),
+`rotor_to_output_ratio 1.0`, `max_voltage 30`, `max_velocity 50`, `servopos [nan, nan]`.
+Offset tables saved as JSON in `cal/`.
+
+### Kv does not reproduce on a cold motor
+
+Three bare runs back to back:
+
+| run | `fit_metric` | `Kv` | resistance | `current_quality_factor` |
+|---|---|---|---|---|
+| 1 | 17.54 | 297.92 | 0.0500 | 132.5 |
+| 2 | 14.96 | 314.73 | 0.0518 | 61.3 |
+| 3 | 15.81 | **317.56** | 0.0511 | 67.8 |
+
+Runs 2 and 3 agree to **0.9%**, tighter than J1's post-bond 1.3%.  Run 1 is the outlier
+on all four metrics simultaneously, and each deviates in the direction a cold motor
+gives: winding resistance low (copper, +0.39%/°C) and `Kv` low (NdFeB loses flux as it
+warms, ≈ −0.12%/°C, so `Kv` rises).  Case temperature went 33 → 36 °C across the three.
+
+§8 says a `Kv` that will not reproduce is a magnet-slip symptom, and that stands — but
+the offset tables ruled slip out here first, which is what left thermal as the
+explanation.  **Take `Kv` from a warmed motor, and discard the first run after a cold
+start.**  A single pair of runs would have shown a 5.6% spread with no way to tell which
+of the two to believe.
+
+### The pre-existing calibration was worse than the one that replaced it
+
+J2 arrived with an offset table of unknown provenance and no `moteus-cal-*.log` for its
+uuid.  Its k=1 eccentricity harmonic was **0.285 rad elec (2.33° mech, 1.75′ at the
+joint)**; the fresh bare calibrations came back at **0.116 rad (0.95°, 0.71′)**.  Both
+are inside a 6′ budget, so nothing would have flagged it — but a factory or
+pre-assembly table is not evidence about the motor as it is now mounted.  Saved as
+`cal/j2-caltable-preexisting.json` before it was overwritten.
+
+### Open before the HD-25 goes on
+
+- `servopos` is deliberately left `[nan, nan]`.  §7's fault 39 comes from bare-motor
+  spinning parking the rotor outside a stale window, and the next operation on this
+  joint is a breakaway probe that needs nan anyway.  **Set real limits in output rev at
+  §4 step 9**, once the ratio is 0.0125 — do not leave it nan past that point.
+- PID is still `kp 80 / kd 0.5 / ki 0.2 / ilimit 1.5`, inherited, not chosen.  J1's bare
+  values were `kp 4.0 / kd 0.05`.  These get replaced by the N²-scaled set at §4 step 11
+  regardless, but until then J2 is stiff for a bare rotor.
+- Breakaway has never been measured on J2 — it cannot be, with no transmission on it.
+
+### 2026-08-15, HD-25 II attached — §4 steps 7-12 complete, joint tuned
+
+Output flange **bare and unloaded**, travel unrestricted — the same conditions §4b's J1
+friction numbers were taken under, so the two are comparable.
+
+`rotor_to_output_ratio 0.0125` verified by readback per §3: +0.1750 rotor rev read back
+as **+0.002182** output rev against +0.0021875 expected.
+
+#### Breakaway — the first valid measurement on this machine
+
+Every J1 breakaway number in this document was taken through an uncoupled encoder magnet
+and is void.  J2's is the first taken through a verified position reference.
+
+| | J2 measured | J1 (§4b, void) |
+|---|---|---|
+| at the rotor | **0.260-0.320 Nm** | 0.20-0.25 Nm |
+| at the output x80 | **20.8-25.6 Nm** | ~18 Nm |
+| spread across 3 sites, both directions | **1.19x** | 1.2x |
+
+Two independent runs an hour apart returned 0.260-0.310 and 0.270-0.320 Nm.  The
+uniformity is the acceptance criterion that does not need a datasheet (§5): 1.19x is
+drive preload, not a local obstruction.  At the rotor, 0.31 Nm is 18% of the mj5208's
+1.7 Nm peak; against J2's 60 Nm design torque the output-frame figure is ~41%.
+
+A third, independent estimate agrees.  §4b's `sse x kp` identity, applied to the sweep
+rows that actually moved (kp 12800), gives **20-21 Nm at the output**.  Direct probe and
+inferred-from-gains land in the same place, which is the cross-check that says the
+position reference is sound.
+
+#### Friction and the torque ceiling squeeze the sweep to nothing
+
+The default 15-point sweep returned **no usable point** — 6 never settled, 9 torque
+saturated.  This is arithmetic, not a tuning error, and it will recur on J1 and J3:
+
+| kp | peak torque on a 0.002 rev step | outcome |
+|---|---|---|
+| 6 400 | 13.2 Nm | under breakaway — never moved, `sse` = the whole step |
+| 12 800 | 25-26 Nm | marginal, barely moved |
+| 25 600 | 50 Nm | saturated |
+| 51 200 / 102 400 | 50 Nm | saturated |
+
+For a fixed step size A, a gain is both above breakaway and unsaturated only while
+`breakaway/A < kp < max_torque/A`.  That window is **`max_torque / breakaway` wide — here
+50/23 ≈ 2.2x** — so a sweep spanning 16x of kp cannot avoid falling out of it at both
+ends.  §4b's advice to raise `--max-torque` above breakaway is necessary but not
+sufficient; on a joint whose friction is ~46% of the torque ceiling, **pick kp from the
+accuracy requirement and use the sweep to confirm stability, not to search.**
+
+`sse x kp` stays the useful output of a sweep that otherwise rejects everything.
+
+#### Integral action, and what `ilimit` actually has to clear
+
+Fixed `kp 25600 / kd 320`, 0.002 rev step, only `ki`/`ilimit` varying:
+
+| `ki` | `ilimit` | resting error | J1 (§4b) |
+|---|---|---|---|
+| 0 | 0 | 14.20' | 12.88' |
+| 10 000 | 35 | 5.30' | 3.65' |
+| **30 000** | **35** | **0.68'** | **0.68'** |
+| 100 000 | 35 | 0.31', but 0.7% overshoot | no further gain |
+| 30 000 | **20** | **2.66'** | — |
+
+The last row is new.  §4b asserts `ilimit` must sit at or above breakaway or the
+integrator cannot reach far enough to break stiction; setting it to 20 Nm, just under the
+21.6 Nm measured breakaway, costs **3.9x the resting error**.  That is now measured
+rather than argued.
+
+But the rule is a threshold, not a gradient.  `ilimit` at 35 / 50 / 70 Nm gave mean
+resting errors of 1.86' / 1.94' / 1.94' on 0.010 rev steps — indistinguishable.  **Clear
+breakaway and stop; headroom past that buys nothing.**
+
+`ki 100000` was rejected despite the better number: it introduces overshoot, and
+overshoot on a camera axis shows up directly in frame.
+
+#### Accuracy depends on how far the joint moved
+
+Closed loop against the flashed gains, `maximum_torque 50`:
+
+| step | resting error |
+|---|---|
+| ±0.002 rev (0.72°) | 0.68-1.01' |
+| ±0.010 rev (3.60°) | 1.20-2.52', mean 1.86' |
+
+Error reaches its final value within 1-2 s and is then flat through 6 s — no drift, no
+hunting, so this is not integrator wind-up time.  Raising `ilimit` does not move it
+(above).  The most likely cause is harmonic-drive kinematic error and position-dependent
+stiction varying over the output revolution, i.e. **where the joint lands matters**.
+Both figures are inside a 6 arcmin budget.
+
+One −0.010 rev step returned **11.42'** and did not reproduce in three subsequent
+attempts or in the settling test.  Recorded, unexplained, not reproduced.
+
+#### Final state, written to flash
+
+```
+rotor_to_output_ratio 0.0125    servopos [-0.25, +0.25] output rev
+kp 25600   kd 320   ki 30000   ilimit 35
+max_voltage 30     max_velocity 50     phase_invert 0
+Kv 317.56          resistance 0.0511   fit_metric 15.81
+```
+
+Bus held 24.00 V through every step — no regeneration, §2's protection never tested in
+anger but correctly configured.  Case temperature 26 → 41 °C over the session.
+
+#### servopos is a BENCH window, and config.py disagrees with it
+
+`servopos` is written at **±0.25 output rev (±90°)**, which is a commissioning value for a
+bare output flange with unrestricted travel — not J2's real travel.  It must be narrowed
+before the arm goes on.
+
+It is deliberately not `config.py`'s value, and the reason is worth keeping.  `config.py`
+declares J2 at `position_min/max = ±1.5` **motor** rev, which through 80:1 is ±0.01875
+output rev.  The joint came to rest at **+0.0448 output rev (16.1°)** after the probes —
+*outside* that window.  Writing the config.py-derived limits would have faulted 39 on the
+next `set_position`, which is precisely the §7 trap that cost J1 a session, and it would
+have looked like a seized drive.  **After any open-loop probing, check where the rotor
+actually parked before writing position limits.**
+
+Separately: ±1.5 motor rev is **±6.75° of shoulder travel**, which does not look like a
+real mechanical limit for this joint.  Either `config.py`'s limits are placeholders, or
+they are already meant as joint units and the comment is wrong.  Resolve this when
+converting that file to joint units per §3 — until then the two reductions stack.

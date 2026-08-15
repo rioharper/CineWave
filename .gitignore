@@ -7,6 +7,7 @@
 
 # moteus calibration / commissioning logs (tune.py, moteus_tool)
 moteus-cal-*.log
+cal/
 
 # Python
 __pycache__/
