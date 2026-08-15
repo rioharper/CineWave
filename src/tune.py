@@ -220,7 +220,30 @@ BREAKAWAY_LIMIT_NM_INPUT = 0.40
 # regenerates, and the RSP-1500-24's OVP latches off well below the moteus
 # fault level.  Tripping the test is much cheaper than tripping the supply.
 VBUS_ABORT = 28.5
-TEMP_ABORT = 70.0
+
+# Raised 70 -> 85 on 2026-08-15, and it is worth being exact about what that
+# buys, because it is less than it looks.
+#
+# WHAT THE NUMBER MEASURES.  `Register.TEMPERATURE` is the CONTROLLER BOARD, not
+# the motor: `servo.enable_motor_temperature` is 0 and
+# `servo.motor_fault_temperature` is nan, so no winding thermistor is fitted on
+# any joint here.  Winding temperature is unknown and can differ from the board
+# in either direction.  A high board reading is evidence; a low one is not.
+#
+# WHAT ACTUALLY STOPS FIRST.  `servo.fault_temperature` is 75 on this firmware,
+# so raising this guard past 75 does not extend the usable range past 75 — the
+# controller faults on its own and the failure arrives as mode 1 rather than as
+# a message that says "too hot".  This move is therefore worth 5 C of headroom
+# (70 -> 75), not 15.  Raising the firmware limit is a separate decision about
+# the r4.11's own rating and is not made here.
+#
+# WHAT HAPPENS LONG BEFORE EITHER.  `servo.temperature_margin` is 25, so the
+# controller starts DERATING available torque at 75 - 25 = 50 C.  On a joint
+# whose breakaway is 24-32 Nm that matters: as the board warms past 50 the
+# torque ceiling falls toward the friction, the joint gets sticky, and the
+# operator pushes harder — which heats it faster.  If a session gets worse the
+# longer it runs, suspect the derate before suspecting the mechanism.
+TEMP_ABORT = 85.0
 
 # Position-dependent stiction means a single probe can land in a tight spot and
 # read high.  Probe from several rotor positions and take the minimum.
