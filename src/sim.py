@@ -13,6 +13,11 @@ What is simulated:
     * position/velocity integration that respects the commanded velocity_limit,
       accel_limit and maximum_torque, with a trapezoidal approach so a joint
       brakes into its target instead of sailing past it
+    * open-loop torque (kp_scale=0, kd_scale=0, feedforward_torque=X) against a
+      static friction band, which is the mode every diagnostic in tune.py
+      establishes direction and breakaway in — without it those probes read as
+      a seized joint here, and the one thing they must not do on the arm
+      (walk it into its own structure) could not be rehearsed off the arm
     * a virtual hard stop on every joint with needs_homing=True, so the homing
       state machine really does seek, stall, confirm, rezero and center
     * a mechanical end of travel on every joint, whether it homes or not, so a
@@ -79,7 +84,20 @@ SIM_TRAVEL = 12.0              # rotor rev each way from the startup pose before
                                # travel ENDS somewhere, not where.
 SIM_INERTIA = 0.015            # rotor Nm per rev/s² — sets how torque reads
                                # under acceleration
-SIM_FRICTION = 0.02            # rotor Nm of Coulomb friction, opposes motion
+SIM_FRICTION = 0.02            # rotor Nm of Coulomb friction, opposes motion.
+                               # Doubles as the static band an open-loop probe
+                               # has to clear before anything moves, so
+                               # `tune.py check` finds a breakaway here at
+                               # roughly this value. It is well under a real
+                               # HD-25 II's 0.26-0.32 Nm, which puts the
+                               # simulated joint in the cogging-dominated
+                               # regime of motor-commissioning.md §5 — the
+                               # absolute-spread branch rather than the ratio
+                               # one. That is a property of this number, not a
+                               # claim about any drive.
+SIM_REST_VELOCITY = 1e-6       # rev/s under which the joint counts as stopped
+                               # for the static-friction test. The model brakes
+                               # to exactly zero, so this only has to be small.
 SIM_DROOP_RATE = 0.08          # rev/s a gravity-loaded joint slides when the
                                # motor is stopped or faulted
 SIM_KT = 0.06                  # Nm per amp at the rotor, roughly an mj5208 —
@@ -92,6 +110,16 @@ SIM_KT = 0.06                  # Nm per amp at the rotor, roughly an mj5208 —
 SIM_GRAVITY_LOAD = {
     2: 0.12,   # J2 shoulder — 16% of its 0.75 Nm rotor budget
     3: 0.05,   # J3 elbow    — 16% of its 0.31 Nm rotor budget
+}
+
+# Rotor-frame position gains, reported through the N² scaling of §3 so a
+# simulated controller answers with the sort of numbers a commissioned one
+# carries — J1/J2 at 80:1 come back near the kp 25600 / kd 320 that J2 actually
+# tuned to. Nothing in the model reads them: they exist so the stages of
+# tune.py that refuse to run against kp 0 can be rehearsed.
+SIM_PID_DEFAULTS = {
+    "servo.pid_position.kp": 4.0,
+    "servo.pid_position.kd": 0.05,
 }
 
 _MIN_DT = 1e-4     # floor on the integration step, so dt never divides by zero
@@ -261,15 +289,29 @@ class SimJoint:
     # ── Commands ─────────────────────────────────────────────────────────
 
     def drive(self, position, velocity, velocity_limit, accel_limit,
-              maximum_torque):
+              maximum_torque, feedforward_torque=None,
+              kp_scale=None, kd_scale=None):
         """One step of set_position(). position=None/NaN means velocity mode,
-        which is how homing.py seeks the hard stop."""
+        which is how homing.py seeks the hard stop.
+
+        kp_scale=0 with kd_scale=0 removes the loop entirely and hands control
+        to feedforward_torque, which is the mode tune.py does all of its
+        plant identification in — see _torque_drive.
+        """
         dt = self._advance()
         max_torque = (maximum_torque if maximum_torque is not None
                       else self.torque_ceiling)
 
         if self._faulted():
             self._coast(dt)
+            return
+
+        # Both scales at zero is the firmware's own way of saying "no
+        # feedback", so key off that rather than off position being NaN:
+        # homing.py sends NaN with the loop still closed, and it must keep
+        # getting velocity mode.
+        if kp_scale == 0 and kd_scale == 0:
+            self._torque_drive(dt, feedforward_torque or 0.0, max_torque)
             return
 
         self.mode = MODE_POSITION
@@ -300,6 +342,49 @@ class SimJoint:
         self.torque = clamp(self.inertia * accel + load, -max_torque, max_torque)
 
         self._apply_hard_stop(desired_v, max_torque)
+
+    def _torque_drive(self, dt: float, feedforward: float, max_torque: float):
+        """Open loop: a commanded torque, and whatever the plant does with it.
+
+        The model is the one the breakaway probe assumes — a static band that
+        has to be cleared before anything moves at all, and the same friction
+        opposing motion once it is:
+
+            at rest   |applied - gravity| <= friction  ->  nothing moves
+            moving    friction opposes the velocity, net torque accelerates
+
+        That band is what makes a torque ramp find a repeatable breakaway
+        value, which is the whole measurement `tune.py check` exists to take.
+        Without it a linear plant moves under any torque at all and the ramp
+        reports its first increment, which looks like a joint with no friction
+        rather than like a joint that has not been modelled.
+
+        Gravity is signed and is NOT scaled by the applied torque, so a probe
+        that pushes uphill on J2 or J3 has to clear friction plus the load and
+        one that pushes downhill has to clear less. Real joints behave that
+        way, and it is why direction checks are read as a pair.
+        """
+        applied = clamp(feedforward, -max_torque, max_torque)
+        self.mode = MODE_POSITION
+        net = applied - self.gravity
+
+        if abs(self.velocity) <= SIM_REST_VELOCITY:
+            if abs(net) <= self.friction:
+                # Held by stiction. Torque is real and current is flowing —
+                # which is exactly the reading that separates "binding" from
+                # "no torque reaching the motor" in §7's table.
+                self.velocity = 0.0
+                self.torque = applied
+                self._apply_hard_stop(0.0, max_torque)
+                return
+            net -= _sign(net) * self.friction
+        else:
+            net -= _sign(self.velocity) * self.friction
+
+        self.velocity += (net / self.inertia) * dt
+        self.raw += self.velocity * dt
+        self.torque = applied
+        self._apply_hard_stop(_sign(self.velocity), max_torque)
 
     def stop(self):
         """set_stop(): torque off, faults cleared — same as the firmware."""
@@ -352,6 +437,15 @@ class SimJoint:
         surveyed limits and control.py's travel preflight passes. `conf set`
         them to NaN to exercise the not-zeroed-since-power-up branch.
 
+        The position gains are there for the same reason again: they are the
+        N²-scaled ones a commissioned joint carries, so `tune.py ki` — which
+        refuses to run against kp 0, because ki/kp is the quantity that ports
+        between joints and is undefined there — can be rehearsed. The model
+        does not USE them; it tracks its target trapezoidally whatever the
+        gains say. So a sweep here exercises the procedure, the excursion cap
+        and the bookkeeping, and says nothing whatever about which gain is
+        better. Do not read a simulated sweep as tuning.
+
         An unknown key answers "0" the way the firmware would for an integer
         setting — but servopos is not one of those, and answering 0 there would
         read as a joint clamped to a single point rather than an unset limit.
@@ -360,6 +454,9 @@ class SimJoint:
             return self.conf[key]
         if key == "motor_position.rotor_to_output_ratio":
             return f"{self._ratio:.6f}"
+        if key in SIM_PID_DEFAULTS:
+            reduction = 1.0 / self._ratio
+            return f"{SIM_PID_DEFAULTS[key] * reduction ** 2:.6f}"
         if key in ("servopos.position_min", "servopos.position_max"):
             entry = calibration.for_motor(self.motor_id)
             if entry is None:
@@ -477,9 +574,13 @@ class Controller:
 
     async def set_position(self, *args, position=None, velocity=None,
                            velocity_limit=None, accel_limit=None,
-                           maximum_torque=None, query=False, **kwargs):
+                           maximum_torque=None, feedforward_torque=None,
+                           kp_scale=None, kd_scale=None,
+                           query=False, **kwargs):
         self._joint.drive(position, velocity, velocity_limit,
-                          accel_limit, maximum_torque)
+                          accel_limit, maximum_torque,
+                          feedforward_torque=feedforward_torque,
+                          kp_scale=kp_scale, kd_scale=kd_scale)
         return self._result() if query else None
 
     async def query(self, *args, **kwargs):

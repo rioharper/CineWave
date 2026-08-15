@@ -209,7 +209,7 @@ IK is the next real piece of work in a CineWave v2.
 | `homing.py` | Hard-stop homing state machine, for the joints that have a stop. Also a standalone CLI. |
 | `travel.py` | The other half: measures travel and places zero by hand, for J1–J3, which have no stop. Standalone CLI. |
 | `calibration.py` | What `travel.py` writes and everything else reads — a joint's measured travel and the mark its zero is taken from. |
-| `tune.py` | Per-joint commissioning: encoder, calibration table, direction and breakaway gates, gear ratio, PID sweep. Standalone CLI. |
+| `tune.py` | Per-joint commissioning: encoder, calibration table, direction and breakaway gates, gear ratio, PID sweep. Standalone CLI. On a joint with limited travel, cap every stage with `--max-excursion DEG` and rehearse with `--sim` first. |
 | `stream.py` | Standalone camera pipeline. Not part of the arm control stack. |
 | `sim.py` | Fake `moteus` module — simulated joints, so the whole stack runs with no CAN bus. |
 | `demo.py` | The ten-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. |

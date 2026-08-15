@@ -3,8 +3,10 @@
 Derived from bringing up **J1 · Base** (motor id 1, mj5208 + moteus r4.11 + HD-25 II
 80:1) on 2026-08-14.  Everything here was measured on real hardware unless marked
 *inferred*.  **J2 and J3 are complete through §4** — bare-motor stage, drive attached,
-breakaway measured and PID tuned.  J1 is complete through the bare-motor stage only and
-still needs its drive refitted and validated.  **J4 is complete through §4 step 6** and
+breakaway measured and PID tuned.  **J1 has its HD-25 II and the rest of the arm on it**
+and is at §4 step 7, which makes it the first joint to be commissioned against a real
+travel limit rather than a free flange — see §4c, which exists because of it.  **J4 is
+complete through §4 step 6** and
 ready for its capstan — its magnet was found bonded but misaligned (Finding 17), re-seated,
 and now carries the cleanest offset table on the machine.  J5–J6 follow the same sequence.
 
@@ -360,6 +362,111 @@ Stock moteus ships `ki = 0` and `ilimit = 0`.  On a harmonic-drive joint with an
 spec, leaving them there gives up an order of magnitude of accuracy for nothing.  Set
 `ilimit` at or above the breakaway torque in the controller's current frame, or the
 integrator cannot reach far enough to break stiction.
+
+---
+
+## 4c. Every procedure above assumes a flange that can turn forever
+
+Added 2026-08-15, when J1 became the first joint to reach §4 step 7 **carrying
+the arm**.  J2 and J3 were commissioned with the output bare, unloaded and free
+to rotate without limit, and that is stated in both their sections as the
+condition that makes their numbers comparable.  It is also, silently, the
+condition the *tooling* was written under.
+
+Three stages walk the joint a long way and none of them put it back:
+
+| stage | movement, at an 80:1 output | in one direction? |
+|---|---|---|
+| `check` direction gate | ±9° | no, it probes both ways |
+| `check` breakaway, 3 sites | up to +9° per site | **yes** |
+| `sweep`, 15 points at the default amplitude | **54°** | **yes** |
+
+`_step` commanded `start + amplitude` and never returned, so N same-signed
+points drift N × amplitude.  On a bare flange all of this is free.  On the arm
+it is how the machine gets driven into its own structure.
+
+### A soft bound is worse than a hard one, not better
+
+J4 and J5 stop against hard stops, which hold a joint that drives into them and
+which homing uses as its reference.  J1-J3 have no stop: they run out of travel
+against cable and interference, which neither hold the joint nor produce a
+reading that says the limit was reached.  **Nothing on the machine will stop a
+probe that walks too far**, and nothing in the telemetry will say it happened.
+
+### `--max-excursion`
+
+Every motion path in `tune.py` now measures itself against the pose its stage
+started in and aborts past a budget in degrees at the joint:
+
+```
+python3 src/tune.py --id 1 --max-excursion 7 check --reduction 80
+```
+
+The budget defaults to **half the joint's travel from `config.py`** — surveyed
+where a survey exists, declared where it does not — so the default is not
+"unbounded".  `--max-excursion 0` disables it, the same escape hatch
+`caltable --max-harmonic-deg 0` has, and `--bare` is exempt because nothing is
+attached to hit anything.
+
+Three things change beyond the abort, and the first is the one that matters:
+
+- **the probes are re-sized to fit the budget, not merely caught by it.**  A
+  probe that aborts has told you nothing about the joint; a probe that was short
+  enough to finish has.  The direction gate takes half the budget and refuses
+  outright if that leaves it less than the `PROBE_MOVE` that counts as motion at
+  all — at which point the honest answer is that this axis has to have had its
+  direction proven bare.
+- **the breakaway sites alternate** either side of the anchor instead of walking
+  one way, so three distinct positions cost one nudge of travel rather than
+  three.
+- **`sweep` alternates the sign of its step**, as `ki` already did.  It costs a
+  little comparability — consecutive points approach from opposite directions
+  and friction is not perfectly symmetric — which is much the cheaper price.
+
+### What a capped breakaway measurement is not
+
+§5 says to probe from several rotor positions and keep the minimum, because
+harmonic-drive stiction varies strongly with output angle — on J1 the same drive
+read 16 Nm at one position and would not move under 28 Nm about 40° away.
+
+**A joint capped to a few degrees cannot sample that.**  The sites remain
+independent in *rotor* angle, which is what the cogging-dominated regime of §5
+needs, but the uniformity figure now means "uniform over ±3.5°" rather than
+"uniform over the revolution".  `check` prints the span it actually spread over
+and records it as `site_span_deg` beside the spread, because a uniformity number
+without the angles it covers is not a measurement.  Read the two together.
+
+### `check` used to leave the firmware limits off
+
+It clears `servopos` to NaN for the probes, which §7 requires — a rotor parked
+outside a stale window faults 39 on every command and reads as infinite
+stiction.  It then left them cleared, which is correct when the next thing you
+do is more probing and wrong when the next thing is `sweep` closing a position
+loop with no firmware limit under it.
+
+It now restores them, **conditionally**: if the probes left the joint outside
+the window it refuses and says so, because writing limits a joint is already
+outside converts a good state into fault 39.  That is J2's experience — it came
+to rest at +0.0448 output rev, 16° outside what `config.py` implied — encoded
+in the tool rather than remembered.
+
+### Rehearse it first
+
+`tune.py --sim` runs any stage against `sim.py`, which now models open-loop
+torque against a static friction band so the direction and breakaway probes
+actually execute rather than reading as a seized joint.  It exercises the
+sequence, the guards and the bookkeeping.  **It says nothing about gains** — the
+model tracks its target trapezoidally whatever the gains are, so every row of a
+simulated sweep looks the same.  Do not read one as tuning.
+
+### The survey moves to the end, and that is a reordering of §4
+
+Step 13 says to survey travel after tuning.  On a joint with limited travel that
+ordering is not a preference: `travel.py` jogs under a position loop, so it
+needs gains that hold, and the gains need the joint to be commandable first.
+The consequence is that **steps 8-12 run against an operator's estimate of the
+travel** — which is what `--max-excursion` is for, and why the estimate should
+be the conservative end of what the joint looks like it has.
 
 ---
 
@@ -836,6 +943,84 @@ trusted before it was verified: that the HD-25 was binding (it was never implica
 that the encoder read *backwards* and wanted `motor_position.sources.0.sign -1` (it does
 not read backwards; it barely reads at all, and that change would have buried the fault
 under a second wrong assumption).  Hence the new step 2 in §4.
+
+### 2026-08-15, HD-25 II and the arm attached — at §4 step 7
+
+The drive is on and so is the rest of the arm, which makes J1 the first joint to
+reach this stage against a real travel limit.  Read off the controller before
+starting, nothing energized:
+
+```
+mode 0   fault 0   position -0.300842 rotor rev   bus 24.00 V   28 C
+rotor_to_output_ratio 1.0        servopos [-1.0, +1.0]  (rotor rev, bench)
+kp 4.0   kd 0.05   ki 0   ilimit 0                (bare-motor gains)
+max_voltage 30   max_velocity 50   phase_invert 1   resistance 0.0539
+```
+
+Position held to ±0.0001 rotor rev over 4 s, with velocity reading ±0.03 rev/s of
+estimator noise — at rest, not back-driving.  §2's bus protection survived from
+the bare session.  The gains are the bare set and are **6400x too soft** through
+80:1.
+
+**Travel is roughly ±10-20°, bounded by cable and structure, and the joint is
+parked near the middle.**  That is an operator's estimate, not a measurement;
+measuring it is step 13 and cannot happen until the joint is commandable.  Until
+then it is what sizes `--max-excursion`, and the conservative end of it is the
+number to use.
+
+#### The order for this joint
+
+1. **Ratio.**  `ratio --reduction 80`, verified by readback per §3: −0.300842
+   rotor rev must come back as **−0.0037605** output rev.  Rezero at the current
+   pose first — J1 has never been surveyed, so there is no zero to destroy and
+   §9's rule against rezeroing does not apply yet.
+2. **`servopos` ±0.025 output rev (±9°)**, deliberately *wider* than the ±7°
+   excursion budget, so the software guard aborts cleanly before the firmware
+   faults 39 and imitates a seized drive (§7).  A bench window in the §9 sense:
+   it stays in flash, the surveyed limits never do.
+3. **`check --max-excursion 7 --reduction 80 --probe-torque 0.30`.**  The first
+   valid breakaway ever taken on J1 — every earlier figure went through the
+   uncoupled magnet of Finding 9 and is void.  It is *not* comparable to J2's
+   0.260-0.320 Nm either, which was a bare flange; this one carries the arm.
+   Direction was verified bare after the re-bond, so an inversion here means
+   stop and re-read §1/§7, not tune.
+
+   `--probe-torque 0.30` rather than the 0.35 default: `_open_loop` sets its
+   ceiling at `probe + 0.05` rotor Nm, and 0.35 + 0.05 = 0.40 rotor = **32 Nm at
+   the joint**, over J1's 30 Nm `design_torque`.  0.30 lands the ceiling at 28.
+
+   **If a direction probe comes back "never broke away", suspect the clock
+   before the drive.**  The probe holds torque for a fixed 2 s, which is ample
+   on a bare rotor and may not be on an arm: the net accelerating torque is
+   whatever is left above breakaway, and the inertia it works against is now the
+   whole arm's.  Raise `--probe-seconds` before concluding anything mechanical —
+   the same shape of mistake as reading a `--probe-max` set under breakaway as a
+   seized transmission (§5).
+4. **Gains from J2, confirmed rather than searched.**  Same HD-25 II, same
+   reduction, so start at `kp 25600 / kd 320 / ki 30000 / ilimit 35`.  §4b's
+   arithmetic says a search would fail anyway: the usable band is
+   `max_torque / breakaway` wide, 2.2x on J2, against a sweep spanning 16x.  Use
+   `sweep --amplitude 0.002` over a few points to confirm stability.
+   `--max-torque 30` is J1's `design_torque` in joint Nm.
+5. **`ki` by ratio, not by value.**  Carry `ki/kp` — J2 ran 1.17; porting the
+   raw `ki` onto a different `kp` is what gave J3 3.8% overshoot.
+6. **Survey** (`travel.py --id 1 survey`), which replaces `config.py`'s ±4.5°
+   placeholder and puts zero on a physical mark.  Then paste the printed
+   `JOINT_DEFS` block back into `config.py`.
+7. **`write`** — gains only.  The surveyed limits must never reach flash (§9).
+
+#### What to expect that J2 and J3 did not show
+
+- **Longer rise times at the same gains, and `kd` mattering more.**  The arm's
+  inertia is on the joint now; a bare flange has almost none.
+- **`ilimit` sized against breakaway may not be enough.**  §4b sizes it that way,
+  which J3's section already flags as right for a bench flange and insufficient
+  for a loaded joint.  J1 is the base axis, so gravity does not load it
+  statically the way it loads the shoulder and elbow — but the mass still has to
+  be accelerated.
+- **A breakaway that speaks for ±3.5°, not for the revolution** (§4c).  The
+  uniformity gate is much weaker evidence on this joint than it was on J2, and
+  `check` records the span alongside the spread so the two are read together.
 
 ---
 

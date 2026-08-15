@@ -841,6 +841,88 @@ Randomise or reverse the order before believing a difference between two conditi
 
 ---
 
+## Finding 19 — The instrument had an assumption in it that the machine outgrew
+
+`tune.py` was written during J1's bare-motor bringup and used on J2, J3 and J4, all with
+the output flange bare and free to rotate without limit.  Every one of those sessions
+records that condition, because it is what makes their friction and accuracy numbers
+comparable.  None of them recorded it as a condition on the **tool**, and it was one.
+
+Three stages move the joint and none return it:
+
+| stage | movement at an 80:1 output | same direction? |
+|---|---|---|
+| `check`, direction gate | ±9° | no — it probes both ways |
+| `check`, 3 breakaway sites | up to +9° per site | **yes** |
+| `sweep`, 15 points at the default amplitude | **54°** | **yes** |
+
+The sweep number is the clearest.  `_step` commands `start + amplitude` and never comes
+back, so N same-signed points drift N × amplitude — arithmetic that was invisible for as
+long as drifting was free.
+
+### It was found by reading, not by breaking something
+
+J1 came back with the harmonic drive **and the rest of the arm** on it, travel bounded at
+roughly ±10-20° by cable and structure.  The question "what is left before we can test
+J1-J3" is what surfaced it: the next command in the sequence would have been `check`, and
+`check` walks up to 27° cumulatively.
+
+That is the part worth keeping.  Nothing had failed, no reading was wrong, and the tool had
+a clean record across four joints.  What changed was the machine it was pointed at, and the
+assumption it had been carrying all along only became load-bearing at that moment.
+
+### A soft limit is the worse case, and it is the one J1-J3 have
+
+J4 and J5 run into hard stops, which hold the joint and produce a stall signature homing is
+built on.  J1-J3 run into cable and interference, which do neither.  There is nothing to
+stall against, nothing in the telemetry that says the limit was reached, and no way for the
+joint to survive arriving there.  **The bound has to be in software because there is no
+other candidate.**
+
+### The fix, and why "abort at the limit" was not enough
+
+`--max-excursion` caps every motion path against the pose its stage started in.  But the
+first version of that idea — let the probes run and abort when they go too far — is a bad
+instrument: an aborted probe has measured nothing, so a joint whose travel is tight would
+simply have no direction check and no breakaway number.
+
+So the probes are **re-sized to fit the budget** instead: the direction gate takes half of
+it and refuses outright if that leaves less than the displacement that counts as motion
+(at which point the honest answer is that the axis needed its direction proven bare), the
+breakaway sites alternate either side of the anchor rather than walking one way, and
+`sweep` alternates its step sign as `ki` already did.  The abort remains as the backstop it
+should have been, not as the mechanism.
+
+### What it costs, stated rather than hidden
+
+A breakaway probed across ±3.5° is not the same measurement as one probed across a
+revolution.  §5's whole uniformity argument rests on stiction varying with output angle —
+J1 read 16 Nm at one position and would not move under 28 Nm 40° away — and a joint capped
+to a few degrees **cannot sample that**.  The sites stay independent in rotor angle, which
+is what the cogging-dominated regime needs, so the number is not meaningless; it is just
+narrower than it looks.  `check` now prints the span it spread over and records it beside
+the spread, because a uniformity figure without the angles it covers invites being read as
+the stronger claim.
+
+### The simulator had the same hole
+
+`sim.py` ignored `feedforward_torque` and treated `kp_scale=0, kd_scale=0` as velocity mode
+with velocity 0 — so every open-loop probe in `tune.py` read as a joint that would not
+move, i.e. as binding.  The one tool that could have rehearsed any of this off the arm was
+the one tool that could not run it.  It now models a static friction band, which is what
+makes a torque ramp produce a repeatable breakaway rather than moving under any torque at
+all.  It still says nothing about gains — the model tracks its target trapezoidally
+whatever they are — and the `--sim` help says so, because a simulated sweep that prints a
+"best" row is exactly the sort of output that gets believed.
+
+**Takeaway:** an instrument's assumptions are invisible while the thing being measured
+still satisfies them.  Four joints of clean history is not evidence that a tool is right
+for the fifth — it is evidence about the four.  When what you are pointing an instrument at
+changes category (free flange → loaded arm, hard stop → soft limit), re-read the
+instrument, not just the reading.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -905,6 +987,13 @@ Randomise or reverse the order before believing a difference between two conditi
 | 2026-08-15 | Root cause: bare rotor still at 10–14 rev/s after `_open_loop`'s fixed 0.3 s settle |
 | 2026-08-15 | Fixed with `_wait_for_rest`; direction check now 1.03× / 1.01× / 1.05× |
 | 2026-08-15 | Finding 17's corroboration claim withdrawn; misalignment rests on harmonics alone |
+| 2026-08-15 | **J1 returned with the HD-25 II and the whole arm on it** — travel now ~±10-20°, bounded by cable and structure |
+| 2026-08-15 | `tune.py` found to assume unlimited travel: `check` walks up to 27°, `sweep` 54° (Finding 19) |
+| 2026-08-15 | `--max-excursion` added — probes re-sized to fit the budget, not merely aborted at it |
+| 2026-08-15 | `sweep` step sign now alternates, as `ki` already did; breakaway sites alternate about the anchor |
+| 2026-08-15 | `check` now restores the `servopos` it cleared, unless the probes left the joint outside it |
+| 2026-08-15 | `sim.py` taught open-loop torque against a static friction band, so the probes can be rehearsed off the arm |
+| 2026-08-15 | J1 read back healthy before the session: no fault, 24.00 V, at rest, bare gains and ratio 1.0 still in flash |
 
 ---
 
@@ -949,11 +1038,16 @@ Randomise or reverse the order before believing a difference between two conditi
   unrestricted travel. Must be narrowed before the arm goes on.
 - **One unexplained outlier.** A single −0.010 rev step on J2 returned 11.42′ against a
   1.20–2.52′ population, and did not reproduce across three retries or the settling test.
-- **J3 gear ratio unverified.** `src/config.py` carries a standing
-  "VERIFY against the drive's label" comment.
-- **Are J3–J6's magnets bonded?** J1's was not and J2's was. Two motors, two different
-  assembly outcomes, so the remaining four are genuinely unknown. Check before each goes
-  into a housing, not after.
+- ~~**J3 gear ratio unverified.**~~ **Closed 2026-08-14** — checked off the drive's label,
+  the HD-17 is 80:1. The controller's `0.02` (1/50) was a stale wrong number, not evidence
+  about the drive.
+- ~~**Are J3–J6's magnets bonded?**~~ **Partly closed.** J3 and J4 are bonded and verified
+  (J4 needed re-seating for *position* — Finding 17 — which is a different question the
+  bonding tests cannot answer). **J5 and J6 remain unknown**; check before each goes into a
+  housing, not after.
+- **J1's breakaway is now capped to a ±3.5° sample** (Finding 19). It is a valid number for
+  the angles probed and it is not the revolution-wide uniformity figure §5 describes. Until
+  the survey widens the budget, read it with `site_span_deg` beside it.
 - **Did the joint physically rotate during the -157 rev event?** The number is
   fictional, but visual confirmation was never obtained.
 - **Why the supply tripped the first time.** Attributed at the time to an unrelated

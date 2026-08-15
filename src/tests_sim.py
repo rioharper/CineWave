@@ -20,6 +20,7 @@ import contextlib
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import sim
 
@@ -31,6 +32,7 @@ import calibration
 import config
 import demo
 import travel
+import tune
 from calibration import JointTravel
 from config import (
     DEFAULT_VELOCITY_LIMIT,
@@ -721,6 +723,208 @@ def test_servopos_guards_under_the_software_clamp():
         assert landed >= low - 1e-6, (
             f"a raw command past position_min put J1 at {landed:+.5f}; "
             f"servopos should have held it at {low:+.5f}")
+
+
+# ─── tune.py's excursion cap ─────────────────────────────────────────────────
+#
+# Every stage of tune.py was written against a bare output flange with
+# unlimited travel, and several of them walk the joint without putting it back.
+# These check that the cap added for J1-on-the-arm actually bounds them, using
+# J1 because it is the joint whose travel is bounded by cable and structure
+# rather than by a stop that would simply hold it.
+
+TUNE_MOTOR_ID = 1
+
+
+def tune_args(**overrides) -> SimpleNamespace:
+    """The Namespace tune.py's parser would hand a stage, minus the parsing.
+
+    Spelled out rather than driven through argparse so a test says what it is
+    testing. Anything the stages read via getattr with a default is still
+    listed, because a missing attribute would exercise the default instead of
+    the value under test and pass for the wrong reason.
+    """
+    args = SimpleNamespace(
+        id=TUNE_MOTOR_ID, probe_torque=None, probe_max=tune.PROBE_MAX,
+        probe_seconds=None, max_excursion=None, sim=True,
+        bare=False, reduction=80.0,
+        max_breakaway=tune.BREAKAWAY_LIMIT_NM_INPUT,
+        amplitude=0.005, kp_scales=[1.0], kd_scales=[1.0],
+        max_overshoot=0.05, max_torque=30.0, settle_band=0.02, out=None,
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def run_tune(stage, args, motor_id: int = TUNE_MOTOR_ID, setup=None):
+    """Run one tune.py stage against the sim.
+
+    Returns (result, peak_deg): what the stage returned, and the furthest the
+    joint ever got from where it started, in degrees at the joint. The peak is
+    sampled from a thread rather than read at the end because the thing being
+    tested is the excursion, not the resting pose — a stage that swings 40 deg
+    and comes back has still swung 40 deg.
+    """
+    sim.reset()
+    if setup is not None:
+        setup(sim.joint(motor_id))
+    start = sim.joint(motor_id).position
+    peak = 0.0
+    done = threading.Event()
+
+    def watch():
+        nonlocal peak
+        while not done.is_set():
+            peak = max(peak, abs(sim.joint(motor_id).position - start))
+            time.sleep(0.002)
+
+    watcher = threading.Thread(target=watch, daemon=True, name="excursion")
+    watcher.start()
+    try:
+        controller = moteus.Controller(id=motor_id,
+                                       query_resolution=tune._query_resolution())
+        stream = moteus.Stream(controller)
+        result = asyncio.run(stage(controller, stream, args))
+    finally:
+        done.set()
+        watcher.join(timeout=2.0)
+    return result, peak * 360.0
+
+
+def test_tune_check_stays_inside_its_excursion_budget():
+    budget_deg = 7.0
+    result, peak_deg = run_tune(tune.cmd_check,
+                                tune_args(max_excursion=budget_deg))
+
+    assert peak_deg <= budget_deg + 1e-6, (
+        f"check walked J1 {peak_deg:.2f} deg against a {budget_deg} deg "
+        "budget — the cap did not hold")
+    # Uncapped, this stage swings +/-9 deg for direction and then nudges up to
+    # 9 deg per site in one direction. A run that moved almost nothing would
+    # satisfy the bound above while proving nothing about it.
+    assert peak_deg > 1.0, (
+        f"check only moved J1 {peak_deg:.2f} deg, so the budget was never "
+        "under any pressure and this test would pass on a broken cap")
+    assert result["direction_ok"]
+    assert result["excursion_deg"] == budget_deg
+    # The span the sites were spread over qualifies the uniformity number, so
+    # it has to reach the record rather than only the console.
+    assert 0 < result["site_span_deg"] <= budget_deg
+
+
+def test_tune_sweep_alternates_so_the_joint_does_not_walk():
+    # Six points at this amplitude is 10.8 deg of one-way drift if the sign
+    # never alternates, which is what `_step` used to do: it commands
+    # `start + amplitude` and never returns. That is over the budget, so the
+    # old behaviour cannot complete this run — it aborts on the refusal in
+    # _step. Completing IS the assertion.
+    amplitude = 0.005
+    points = 6
+    budget_deg = 7.0
+    assert points * amplitude * 360.0 > budget_deg, (
+        "this test only bites while the same-signed drift would exceed the "
+        "budget; lower the budget or raise the point count")
+
+    result, peak_deg = run_tune(
+        tune.cmd_sweep,
+        tune_args(max_excursion=budget_deg, amplitude=amplitude,
+                  kp_scales=[1.0, 2.0, 4.0], kd_scales=[1.0, 2.0]))
+
+    assert len(result["results"]) == points
+    assert peak_deg <= budget_deg + 1e-6, (
+        f"sweep walked J1 {peak_deg:.2f} deg against a {budget_deg} deg budget")
+    # Alternating leaves the joint oscillating between the anchor and one step
+    # away from it, so the peak should be near a single step — plus whatever
+    # the gate that runs first spent, which is capped at half the budget.
+    ceiling = budget_deg * tune.GATE_SHARE + 2 * amplitude * 360.0
+    assert peak_deg <= ceiling, (
+        f"sweep peaked at {peak_deg:.2f} deg, over the {ceiling:.2f} deg a "
+        "gate plus one alternating step should reach — it is still drifting")
+    signs = {result_row["amplitude"] > 0 for result_row in result["results"]}
+    assert signs == {True, False}, "the step sign never alternated"
+
+
+def test_tune_refuses_a_step_that_would_leave_the_budget():
+    # A budget that the direction gate fits inside but a single step does not.
+    args = tune_args(max_excursion=1.0, amplitude=0.01)
+    try:
+        run_tune(tune.cmd_sweep, args)
+    except RuntimeError as exc:
+        assert "EXCURSION" in str(exc), f"wrong failure: {exc}"
+        assert "Refused before commanding it" in str(exc), (
+            "a step knows its target in advance, so it must be refused rather "
+            f"than driven into the guard: {exc}")
+    else:
+        raise AssertionError(
+            "a 3.6 deg step inside a 1.0 deg budget was allowed to run")
+
+
+def test_tune_check_restores_the_firmware_limits_it_cleared():
+    """check clears servopos for its probes; sweep then closes a loop.
+
+    Leaving them cleared is right on a bare flange and wrong on the arm — the
+    stage after this one drives a position loop, and NaN limits mean nothing
+    below the excursion cap is guarding it.
+    """
+    def window(joint):
+        joint.conf["servopos.position_min"] = "-0.05"
+        joint.conf["servopos.position_max"] = "0.05"
+
+    run_tune(tune.cmd_check, tune_args(max_excursion=7.0), setup=window)
+    joint = sim.joint(TUNE_MOTOR_ID)
+    assert joint.conf_get("servopos.position_min") == "-0.05", (
+        "check cleared servopos for its probes and never put it back, so the "
+        "sweep that follows would run with no firmware limit at all")
+    assert joint.conf_get("servopos.position_max") == "0.05"
+
+
+def test_tune_check_leaves_limits_clear_when_the_joint_parked_outside_them():
+    """The other half: restoring a window the joint is outside faults 39.
+
+    J2 came to rest 16 deg outside the limits config.py implied, and writing
+    them back would have read as a seized drive. Refusing is the safe answer;
+    doing it silently either way is not.
+    """
+    def elsewhere(joint):
+        # A window nowhere near where the probes leave the joint.
+        joint.conf["servopos.position_min"] = "0.10"
+        joint.conf["servopos.position_max"] = "0.20"
+
+    run_tune(tune.cmd_check, tune_args(max_excursion=7.0), setup=elsewhere)
+    joint = sim.joint(TUNE_MOTOR_ID)
+    assert abs(joint.position) < 0.10, (
+        "the probes were expected to leave the joint outside that window; "
+        "this test proves nothing if they did not")
+    assert joint.conf_get("servopos.position_min").lower() == "nan", (
+        "check restored a window the joint is parked outside — every "
+        "subsequent position command would fault 39 and read as binding")
+
+
+def test_tune_excursion_budget_comes_from_config_by_default():
+    jdef = joint_def(TUNE_MOTOR_ID)
+    low, high = position_range(jdef)
+    expected_deg = ((high - low) / 2.0) * 360.0
+
+    # Geared: the controller reports joint rev, so the budget converts 1:1.
+    budget = tune._excursion(tune_args(), 0.0, ratio=1.0 / 80.0, reduction=80.0)
+    assert abs(budget.deg(budget.budget) - expected_deg) < 1e-9, (
+        f"default budget {budget.deg(budget.budget):.3f} deg is not half of "
+        f"J1's declared travel ({expected_deg:.3f} deg)")
+
+    # Bare: the controller reports ROTOR rev, so the same physical angle is 80x
+    # the number — and must still print as the same angle at the joint.
+    bare_frame = tune._excursion(tune_args(), 0.0, ratio=1.0, reduction=80.0)
+    assert abs(bare_frame.budget - budget.budget * 80.0) < 1e-9, (
+        "the budget did not convert into the rotor frame, so it would bound "
+        "the wrong quantity before `ratio` has run")
+    assert abs(bare_frame.deg(bare_frame.budget) - expected_deg) < 1e-9, (
+        "the budget converts into the rotor frame but does not report back at "
+        "the joint, so the flag and the error message disagree on units")
+
+    # The two escape hatches.
+    assert tune._excursion(tune_args(max_excursion=0), 0.0, 0.0125, 80.0) is None
+    assert tune._excursion(tune_args(bare=True), 0.0, 1.0, 80.0) is None
 
 
 if __name__ == "__main__":

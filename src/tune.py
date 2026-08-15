@@ -13,9 +13,28 @@ you can stop between them and look at the machine:
     python3 tune.py --id 1 sweep        # step-response sweep over kp/kd
     python3 tune.py --id 1 ki           # resting error vs overshoot over ki
     python3 tune.py --id 1 write        # persist whatever is staged in RAM
+    python3 tune.py --sim --id 1 check  # rehearse any of it; nothing moves
 
 Nothing here writes flash except `write`.  Every other stage stages values in
 RAM, so a power cycle is always the undo.
+
+WHY `--max-excursion` EXISTS
+    Every stage below was written against a bare output flange that could turn
+    forever, and several of them walk the joint a long way without putting it
+    back.  `check` swings +/-9 deg at an 80:1 output to read direction and then
+    nudges up to another 9 deg per breakaway site, all in the same direction;
+    `sweep` commanded `start + amplitude` and never returned, so 15 points at
+    the default 0.01 output rev drifted 54 deg.  On a flange that is harmless.
+    On a joint carrying the arm it is how the machine gets driven into its own
+    structure -- and J1's travel is bounded by cable and interference, not by a
+    stop that would simply hold it.
+
+    So every motion path here now measures itself against the pose the stage
+    started in and aborts past a budget.  The budget comes from config.py's
+    travel for that joint unless --max-excursion overrides it, the probes are
+    re-sized to fit inside it rather than merely being caught by it, and the
+    site nudges alternate direction so they oscillate about the start instead
+    of walking off it.  --bare is exempt: nothing is attached to hit anything.
 
 WHY THE `check` GATE EXISTS
     A position loop closed around an inverted plant is positive feedback.  With
@@ -45,9 +64,20 @@ import argparse
 import asyncio
 import json
 import math
+import sys
 import time
 
+# Same hook travel.py uses: the simulator has to replace `moteus` in
+# sys.modules before this file binds the name, so it is checked here rather
+# than after argparse.  When tests_sim.py imports this module the simulator is
+# already installed and this is a no-op.
+if "--sim" in sys.argv:
+    import sim
+    sim.install()
+
 import moteus
+
+from config import joint_def, position_range
 
 R = moteus.Register
 
@@ -181,6 +211,15 @@ TEMP_ABORT = 70.0
 # read high.  Probe from several rotor positions and take the minimum.
 PROBE_SITES = 3
 
+# How `check`'s excursion budget is divided between the two things in it that
+# move the joint.  Each is measured from the same anchor and each roughly
+# returns to it -- the direction gate probes both ways, the site nudges
+# alternate -- so they can each be given half without the sum leaving the
+# budget.  The guard is still the backstop; this is what keeps the probes
+# short enough not to need it.
+GATE_SHARE = 0.5
+SITE_SHARE = 0.5
+
 # moteus stores the commutation offset as 64 entries spanning one mechanical
 # revolution.
 OFFSET_TABLE_LEN = 64
@@ -215,6 +254,138 @@ class _Frame:
 
     def to_rotor_rev(self, reported_rev: float) -> float:
         return reported_rev / self.ratio
+
+
+class _Excursion:
+    """How far a stage may walk the joint from the pose it started in.
+
+    Everything else in this file guards against a bad *reading*.  This guards
+    against a bad *move*, which is the failure a joint on the arm has and a
+    joint on the bench does not: the probes are all open-loop, so nothing in
+    them knows where the machine runs out, and none of them return to where
+    they began.  The budget is measured from one fixed anchor rather than
+    per-probe, because the thing that hurts is the sum -- three breakaway
+    sites that each walk a legal distance in the same direction arrive
+    somewhere no single probe would have been allowed to go.
+
+    Units are the controller's current reported frame, so this is output rev
+    once `ratio` has run and rotor rev before it, exactly like `_Frame`.
+    `deg_per_rev` converts that frame back to degrees AT THE JOINT for every
+    message, because the budget was stated in joint degrees and a number that
+    silently changes frame between the flag and the error is how the whole
+    class of unit bugs in §3 got started.
+    """
+
+    def __init__(self, budget_rev: float, anchor: float, source: str,
+                 deg_per_rev: float = 360.0):
+        self.budget = abs(budget_rev)
+        self.anchor = anchor
+        self.source = source
+        self.deg_per_rev = deg_per_rev
+
+    def deg(self, rev: float) -> float:
+        """Reported rev -> degrees at the joint."""
+        return rev * self.deg_per_rev
+
+    def displacement(self, position: float) -> float:
+        return position - self.anchor
+
+    def headroom(self, position: float) -> float:
+        """Reported rev still available in the worst direction from here."""
+        return max(0.0, self.budget - abs(self.displacement(position)))
+
+    async def verify(self, controller, position: float, what: str) -> None:
+        """Abort if `position` is outside the budget.  Stops first, then raises.
+
+        Stopping before raising matters: the alternative leaves the joint under
+        open-loop torque for however long the traceback takes to unwind, in the
+        one situation where it is already going somewhere it should not.
+        """
+        moved = self.displacement(position)
+        if abs(moved) <= self.budget:
+            return
+        await controller.set_stop()
+        raise RuntimeError(
+            f"EXCURSION: {what} walked the joint {self.deg(moved):+.2f} deg "
+            f"from where this stage started, past the "
+            f"{self.deg(self.budget):.2f} deg "
+            f"budget ({self.source}). Stopped. This is the guard working -- the "
+            "joint has moved further than you said it may, so treat the pose as "
+            "unknown and look at the machine before commanding it again.")
+
+    def refuse_target(self, target: float, what: str) -> None:
+        """Reject a commanded pose outside the budget before commanding it.
+
+        A closed-loop step knows its target in advance, so there is no reason
+        to find out by driving there.  The open-loop probes cannot do this --
+        they command torque and discover the displacement -- which is why
+        `verify` exists as well.
+        """
+        moved = self.displacement(target)
+        if abs(moved) <= self.budget:
+            return
+        raise RuntimeError(
+            f"EXCURSION: {what} would command a pose {self.deg(moved):+.2f} "
+            f"deg from where this stage started, past the "
+            f"{self.deg(self.budget):.2f} "
+            f"deg budget ({self.source}). Refused before commanding it. Lower "
+            "--amplitude, or raise --max-excursion if the joint really has the "
+            "room.")
+
+
+def _excursion(args, controller_position: float, ratio: float,
+               reduction: float | None) -> _Excursion | None:
+    """Build the cap for this stage, or None where one is meaningless.
+
+    Resolution order, and the reasoning for each:
+
+      --bare            no cap.  Nothing is bolted to the output, so there is
+                        nothing to run into and a free flange may spin.
+      --max-excursion 0 no cap, explicitly.  Same escape hatch as
+                        `caltable --max-harmonic-deg 0`.
+      --max-excursion D that many degrees at the joint.  What an operator who
+                        has looked at the machine says the room is.
+      otherwise         half the joint's travel from config.py -- surveyed
+                        where a survey exists, declared where it does not.
+                        Half, because the anchor is wherever the joint happens
+                        to be standing and nothing here knows whether that is
+                        the middle of the range or one end of it.
+
+    A joint with no entry in config.py and no flag is refused rather than run
+    uncapped: the whole point is that the default is not "unbounded".
+    """
+    if getattr(args, "bare", False):
+        return None
+    requested = getattr(args, "max_excursion", None)
+    if requested == 0:
+        return None
+
+    if requested is not None:
+        budget_deg, source = requested, "--max-excursion"
+    else:
+        jdef = joint_def(args.id)
+        if jdef is None:
+            raise RuntimeError(
+                f"no JOINT_DEFS entry for motor {args.id}, so there is no "
+                "travel to derive an excursion budget from. Pass "
+                "--max-excursion DEG with the room the joint actually has, or "
+                "--max-excursion 0 to run uncapped on a joint that can spin "
+                "freely.")
+        low, high = position_range(jdef)
+        budget_deg = ((high - low) / 2.0) * 360.0
+        source = f"half of config.py's travel for {jdef['label']}"
+
+    # config.py and --max-excursion are both joint-referenced; the controller
+    # is not until `ratio` has run.  Converting through the reduction is what
+    # keeps a budget meaning the same physical angle on both sides of it -- and
+    # the same conversion runs backwards for every message, so a budget stated
+    # in joint degrees is always reported in joint degrees.
+    budget_rev = budget_deg / 360.0
+    deg_per_rev = 360.0
+    if ratio == 1.0 and reduction:
+        budget_rev *= reduction
+        deg_per_rev /= reduction
+    return _Excursion(budget_rev, controller_position, source, deg_per_rev)
 
 
 def _query_resolution() -> moteus.QueryResolution:
@@ -283,7 +454,8 @@ async def _wait_for_rest(controller, frame: _Frame) -> float:
 
 
 async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
-                     stop_after_rev: float | None = None):
+                     stop_after_rev: float | None = None,
+                     excursion: _Excursion | None = None):
     """Hold a feedforward torque with no position or velocity feedback.
 
     kp_scale=0 and kd_scale=0 remove the loop entirely, so what comes back is
@@ -315,6 +487,9 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
             maximum_torque=frame.torque(abs(torque) + 0.05),
             query=True)
         await _guard(state, f"open loop {torque:+.3f} Nm rotor")
+        if excursion is not None:
+            await excursion.verify(controller, state.values[R.POSITION],
+                                   f"open loop {torque:+.3f} Nm rotor")
         if state.values[R.FAULT] == LIMIT_MAX_VELOCITY:
             limited = True
         velocities.append(state.values[R.VELOCITY])
@@ -338,7 +513,8 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
 
 
 async def _breakaway(controller, sign: int, frame: _Frame,
-                     probe_max: float = PROBE_MAX) -> float | None:
+                     probe_max: float = PROBE_MAX,
+                     excursion: _Excursion | None = None) -> float | None:
     """Ramp open-loop torque until the output moves.
 
     Returns the breakaway torque in ROTOR Nm, or None if it never moved within
@@ -361,6 +537,9 @@ async def _breakaway(controller, sign: int, frame: _Frame,
                 maximum_torque=frame.torque(probe_max + 0.05),
                 query=True)
             await _guard(state, "breakaway probe")
+            if excursion is not None:
+                await excursion.verify(controller, state.values[R.POSITION],
+                                       f"breakaway probe {sign:+d}")
             moved = abs(frame.to_rotor_rev(state.values[R.POSITION] - start))
             if moved > PROBE_MOVE:
                 await controller.set_stop()
@@ -368,6 +547,55 @@ async def _breakaway(controller, sign: int, frame: _Frame,
             await asyncio.sleep(0.01)
     await controller.set_stop()
     return None
+
+
+async def _restore_servopos(controller, stream,
+                            pos_min: str, pos_max: str) -> None:
+    """Put back the firmware limits the probes cleared -- if it is safe to.
+
+    `check` clears servopos to NaN because a rotor parked outside a stale
+    window faults 39 on every command and reads as a seized drive (§7).  It
+    used to leave them cleared, which is correct for a bare flange and wrong
+    for a joint on the arm: the next stage is `sweep`, which closes a position
+    loop, and leaving them NaN means nothing below the excursion cap is
+    guarding that loop at all.
+
+    The restore is conditional for the reason J2 and J3 both learned the hard
+    way -- open-loop probing moves the joint, and J2 came to rest 16 deg
+    outside the window config.py implied.  Writing limits the joint is already
+    outside converts a good state into fault 39.  So check where it actually
+    parked first, and say so rather than doing it silently.
+    """
+    state = await controller.query()
+    position = state.values[R.POSITION]
+    bounds = []
+    for name, raw in (("min", pos_min), ("max", pos_max)):
+        if raw.lower() == "nan":
+            bounds.append(None)
+            continue
+        try:
+            bounds.append(float(raw))
+        except ValueError:
+            bounds.append(None)
+    low, high = bounds
+    if low is None and high is None:
+        print("  servopos was already [nan, nan] -- nothing to restore, and "
+              "the excursion cap is the only bound on anything that follows")
+        return
+    if ((low is not None and position < low)
+            or (high is not None and position > high)):
+        print(f"  NOT restoring servopos [{pos_min}, {pos_max}]: the probes "
+              f"left the joint at {position:+.6f}, outside it. Writing them "
+              "back would fault 39 on the next command and read as a seized "
+              "drive (§7). Re-zero or widen the window, then set it "
+              "deliberately with `ratio`.")
+        return
+    await stream.command(
+        f"conf set servopos.position_min {pos_min}\n".encode())
+    await stream.command(
+        f"conf set servopos.position_max {pos_max}\n".encode())
+    print(f"  servopos restored to [{pos_min}, {pos_max}] "
+          f"(joint parked at {position:+.6f}, inside it)")
 
 
 async def cmd_check(controller, stream, args) -> dict:
@@ -382,7 +610,15 @@ async def cmd_check(controller, stream, args) -> dict:
     probe_torque = args.probe_torque
     if probe_torque is None:
         probe_torque = BARE_PROBE_TORQUE if bare else 0.35
-    probe_seconds = BARE_PROBE_SECONDS if bare else 2.0
+    # A bare rotor reaches `stop_after` in a fraction of this; a joint carrying
+    # an arm may not reach it at all, because the net accelerating torque is
+    # what is left after breakaway and the inertia it works against is the
+    # arm's.  A probe that runs out of time reports too little motion, which
+    # `_verdict` reads as "never broke away" -- a stiction verdict caused by
+    # the clock.  Overridable for exactly that case.
+    probe_seconds = getattr(args, "probe_seconds", None)
+    if probe_seconds is None:
+        probe_seconds = BARE_PROBE_SECONDS if bare else 2.0
     probe_max = args.probe_max
     if probe_max <= PROBE_STEP:
         raise RuntimeError(
@@ -419,14 +655,60 @@ async def cmd_check(controller, stream, args) -> dict:
     await stream.command(b"conf set servopos.position_min NaN\n")
     await stream.command(b"conf set servopos.position_max NaN\n")
 
+    # The reduction has to come from somewhere real.  Deriving it from
+    # rotor_to_output_ratio silently yields 1.0 when `ratio` has not run yet,
+    # which relabels rotor torque as output torque and turns the acceptance
+    # check into a no-op that passes.  Refuse to guess.
+    #
+    # Resolved here rather than beside the breakaway gate that consumes it,
+    # because the excursion budget below is stated at the joint and cannot be
+    # converted without it -- and a stage that is going to refuse should refuse
+    # before it moves the arm, not after the direction probes have run.
+    reduction = None
+    if not bare:
+        explicit_reduction = getattr(args, "reduction", None)
+        if explicit_reduction is not None:
+            reduction = explicit_reduction
+        elif ratio != 1.0:
+            reduction = 1.0 / ratio
+        else:
+            raise RuntimeError(
+                "cannot tell the reduction: rotor_to_output_ratio is 1.0, so "
+                "either the transmission is off (use --bare) or `ratio` has not "
+                "run yet. Pass --reduction N so breakaway can be reported in "
+                "both frames.")
+
+    frame = _Frame(ratio)
+    excursion = _excursion(args, position, ratio, reduction)
+
     # Gate 2 -- direction.  Sustained rotation, not a breakaway transient: a
     # binding drive can recoil either way on release, so only a held velocity
     # is trustworthy.
     print("\ndirection (open loop, sustained rotation)")
     stop_after = BARE_STOP_AFTER_REV if bare else GEARED_STOP_AFTER_REV
-    frame = _Frame(ratio)
-    forward = await _open_loop(controller, probe_torque, probe_seconds, frame, stop_after)
-    reverse = await _open_loop(controller, -probe_torque, probe_seconds, frame, stop_after)
+    if excursion is not None:
+        print(f"  excursion budget +/-{excursion.deg(excursion.budget):.2f} deg "
+              f"at the joint from this pose ({excursion.source})")
+        # Re-size the probe to fit the budget rather than relying on the guard
+        # to catch it.  A probe that aborts has told you nothing about the
+        # joint; a probe that was short enough to finish has.
+        stop_after = min(stop_after,
+                         frame.to_rotor_rev(excursion.budget * GATE_SHARE))
+        if stop_after < 2 * PROBE_MOVE:
+            raise RuntimeError(
+                f"the excursion budget leaves the direction gate only "
+                f"{stop_after:.4f} rotor rev to prove a sign in, against the "
+                f"{PROBE_MOVE} rotor rev that counts as motion at all. A probe "
+                "this short cannot tell direction from stiction. Either the "
+                "joint has more room than --max-excursion says, or this axis "
+                "has to have its direction proven bare (§4 step 5) before the "
+                "transmission goes on.")
+        print(f"  probe capped at {stop_after:.4f} rotor rev "
+              f"= {stop_after * 360.0 / (reduction or 1.0):.2f} deg at the joint")
+    forward = await _open_loop(controller, probe_torque, probe_seconds, frame,
+                               stop_after, excursion)
+    reverse = await _open_loop(controller, -probe_torque, probe_seconds, frame,
+                               stop_after, excursion)
     for result in (forward, reverse):
         note = "  [max_velocity limited]" if result["velocity_limited"] else ""
         print(f"  {result['torque']:+.3f} Nm -> net {result['net_rev']:+7.3f} rev, "
@@ -480,23 +762,9 @@ async def cmd_check(controller, stream, args) -> dict:
         # Nothing to break away from, and the acceptance limit is expressed at
         # the output of a transmission that is not currently bolted on.
         print("\nbreakaway skipped (bare)")
+        await _restore_servopos(controller, stream, pos_min, pos_max)
         return {"ratio": ratio, "breakaway_nm_output": None, "direction_ok": True}
-    # The reduction has to come from somewhere real.  Deriving it from
-    # rotor_to_output_ratio silently yields 1.0 when `ratio` has not run yet,
-    # which relabels rotor torque as output torque and turns the acceptance
-    # check into a no-op that passes.  Refuse to guess.
-    explicit_reduction = getattr(args, "reduction", None)
     max_breakaway = getattr(args, "max_breakaway", BREAKAWAY_LIMIT_NM_INPUT)
-    if explicit_reduction is not None:
-        reduction = explicit_reduction
-    elif ratio != 1.0:
-        reduction = 1.0 / ratio
-    else:
-        raise RuntimeError(
-            "cannot tell the reduction: rotor_to_output_ratio is 1.0, so either "
-            "the transmission is off (use --bare) or `ratio` has not run yet. "
-            "Pass --reduction N so breakaway can be reported in both frames.")
-
     print(f"\nbreakaway (reduction {reduction:g}:1)")
     # The ceiling in both frames, before anything ramps.  A rotor-frame number
     # says nothing about whether it is safe for what is bolted to the output --
@@ -504,13 +772,39 @@ async def cmd_check(controller, stream, args) -> dict:
     print(f"  ceiling {probe_max:.3f} Nm at the rotor "
           f"= {probe_max * reduction:.1f} Nm at the joint  (--probe-max)")
     samples = []
+    nudge_span = GEARED_STOP_AFTER_REV
+    site_span_deg = None
+    if excursion is not None:
+        nudge_span = min(nudge_span,
+                         frame.to_rotor_rev(excursion.budget * SITE_SHARE))
+        site_span_deg = nudge_span * 360.0 / reduction
+        print(f"  sites spread over +/-{site_span_deg:.2f} deg at the joint "
+              "(excursion-capped) -- the spread below is uniformity over THAT, "
+              "not over the output revolution")
     for site in range(PROBE_SITES):
         if site:
             # Nudge to a fresh position so the next probe is independent.
-            await _open_loop(controller, probe_torque, 0.4, frame,
-                             GEARED_STOP_AFTER_REV)
+            #
+            # The direction alternates and the distance grows with it, so the
+            # sites land at the anchor, one nudge either side of it, and so on
+            # -- three distinct output positions spanning +/-nudge_span rather
+            # than three same-signed hops that end up 3 nudges downrange.  On a
+            # bare flange that walk was free; on the arm it is spent out of the
+            # travel budget, and it was spent in one direction.
+            #
+            # What it costs is span: harmonic-drive stiction varies over the
+            # output revolution (§5 saw 2x at 40 deg apart on J1), and a joint
+            # whose budget is a few degrees cannot sample that far apart. The
+            # sites are still independent in ROTOR angle, which is what the
+            # cogging-dominated regime needs, but a breakaway taken this way
+            # characterises the few degrees the arm allows and not the
+            # revolution. Say so when reporting it.
+            nudge_sign = 1 if site % 2 else -1
+            await _open_loop(controller, nudge_sign * probe_torque, 0.4, frame,
+                             nudge_span * site, excursion)
         for sign in (1, -1):
-            torque = await _breakaway(controller, sign, frame, probe_max)
+            torque = await _breakaway(controller, sign, frame, probe_max,
+                                      excursion)
             label = "+" if sign > 0 else "-"
             if torque is None:
                 print(f"  site {site} {label}: no breakaway to {probe_max:.3f} Nm "
@@ -573,12 +867,20 @@ async def cmd_check(controller, stream, args) -> dict:
             "this as a fault.")
     print(f"  magnitude OK against {max_breakaway} Nm at the rotor "
           "(verify against the drive datasheet)")
+    await _restore_servopos(controller, stream, pos_min, pos_max)
+    # site_span_deg goes in the record because it qualifies the spread figure
+    # above: a uniformity number means "uniform over the angles that were
+    # probed", and on a joint capped to a few degrees that is a much weaker
+    # statement than the same number taken across a whole output revolution.
     return {"ratio": ratio, "reduction": reduction, "direction_ok": True,
             "breakaway_nm_rotor": [low, high],
             "breakaway_nm_output": [low * reduction, high * reduction],
             "breakaway_spread": spread,
             "breakaway_spread_nm": absolute,
-            "cogging_dominated": low < COGGING_FLOOR_NM_ROTOR}
+            "cogging_dominated": low < COGGING_FLOOR_NM_ROTOR,
+            "excursion_deg": (excursion.deg(excursion.budget)
+                              if excursion else None),
+            "site_span_deg": site_span_deg}
 
 
 async def _read_offset_table(stream) -> list[float]:
@@ -812,18 +1114,25 @@ async def cmd_ratio(controller, stream, args) -> dict:
     return {"ratio": ratio}
 
 
-async def _step(controller, kp, kd, amplitude, settle_band, max_torque, seconds=2.0):
+async def _step(controller, kp, kd, amplitude, settle_band, max_torque,
+                seconds=2.0, excursion: _Excursion | None = None):
     """One step response.  Returns rise/overshoot/settle/steady-state error.
 
     Gains are applied as kp_scale/kd_scale against the configured kp/kd so the
     sweep never has to write config between points -- config writes are slow
     and a sweep that mutates config is much harder to abort cleanly.
+
+    The step is taken from wherever the joint is now and is not returned, so
+    the caller owns the drift: `sweep` and `ki` both alternate the sign of
+    `amplitude` between points to keep it oscillating about one pose.
     """
     await controller.set_stop()
     await asyncio.sleep(0.3)
     state = await controller.query()
     start = state.values[R.POSITION]
     target = start + amplitude
+    if excursion is not None:
+        excursion.refuse_target(target, f"step kp_scale={kp} kd_scale={kd}")
 
     samples = []
     t0 = time.monotonic()
@@ -835,6 +1144,12 @@ async def _step(controller, kp, kd, amplitude, settle_band, max_torque, seconds=
             maximum_torque=max_torque,
             query=True)
         await _guard(state, f"step kp_scale={kp} kd_scale={kd}")
+        if excursion is not None:
+            # Overshoot, a runaway gain and a joint that gets pushed rather
+            # than driven all land outside the budget without the target ever
+            # having been outside it, so the refusal above is not enough.
+            await excursion.verify(controller, state.values[R.POSITION],
+                                   f"step kp_scale={kp} kd_scale={kd}")
         samples.append((time.monotonic() - t0,
                         state.values[R.POSITION],
                         state.values[R.TORQUE]))
@@ -868,33 +1183,54 @@ async def cmd_sweep(controller, stream, args) -> dict:
 
     Runs the direction gate first and refuses to continue if it fails -- the
     whole reason this file is structured in stages.
+
+    The sign of the step alternates between points, as `ki` does and for the
+    same reason: `_step` commands `start + amplitude` and never returns, so N
+    same-signed points drift N*amplitude.  At the default 15 points and 0.01
+    output rev that was 54 deg of one-way walk, which a bare flange absorbs and
+    an arm does not.  It costs a little comparability -- consecutive points now
+    approach from opposite directions, and friction is not perfectly symmetric
+    -- which is the cheaper of the two prices.
     """
     print("=== gate ===")
-    await cmd_check(controller, stream, args)
+    gate = await cmd_check(controller, stream, args)
 
     kp = float(await _read_conf(stream, "servo.pid_position.kp"))
     kd = float(await _read_conf(stream, "servo.pid_position.kd"))
-    print(f"\n=== sweep === base kp {kp} kd {kd}, step {args.amplitude} output rev")
+    print(f"\n=== sweep === base kp {kp} kd {kd}, step +/-{args.amplitude} output rev")
+
+    # Anchored where the sweep starts rather than reusing the gate's, so the
+    # budget is not already part-spent by the probes that just ran.
+    state = await controller.query()
+    excursion = _excursion(args, state.values[R.POSITION],
+                           gate["ratio"], gate.get("reduction"))
+
+    points = [(kp_scale, kd_scale)
+              for kp_scale in args.kp_scales
+              for kd_scale in args.kd_scales]
 
     results = []
-    for kp_scale in args.kp_scales:
-        for kd_scale in args.kd_scales:
-            result = await _step(controller, kp_scale, kd_scale,
-                                 args.amplitude, args.settle_band, args.max_torque)
-            results.append(result)
-            rise = f"{result['rise_s']:.3f}" if result["rise_s"] else "  -  "
-            settle = f"{result['settle_s']:.3f}" if result["settle_s"] else "  -  "
-            # Saturation masks kp (see motor-commissioning.md §5): once
-            # kp * step exceeds the torque ceiling the move is torque-limited,
-            # raising kp changes nothing, and the extra kd only slows it down.
-            # A saturated row is not evidence about that gain.
-            saturated = result["peak_torque"] >= 0.98 * args.max_torque
-            result["saturated"] = saturated
-            print(f"  kp x{kp_scale:<5.2f} kd x{kd_scale:<5.2f}  "
-                  f"rise {rise}s  overshoot {result['overshoot']*100:5.1f}%  "
-                  f"settle {settle}s  sse {result['steady_state_err_rev']:+.5f} rev  "
-                  f"peak torque {result['peak_torque']:.2f}"
-                  f"{'  SATURATED' if saturated else ''}")
+    for index, (kp_scale, kd_scale) in enumerate(points):
+        amplitude = args.amplitude if index % 2 == 0 else -args.amplitude
+        result = await _step(controller, kp_scale, kd_scale,
+                             amplitude, args.settle_band, args.max_torque,
+                             excursion=excursion)
+        result["amplitude"] = amplitude
+        results.append(result)
+        rise = f"{result['rise_s']:.3f}" if result["rise_s"] else "  -  "
+        settle = f"{result['settle_s']:.3f}" if result["settle_s"] else "  -  "
+        # Saturation masks kp (see motor-commissioning.md §5): once
+        # kp * step exceeds the torque ceiling the move is torque-limited,
+        # raising kp changes nothing, and the extra kd only slows it down.
+        # A saturated row is not evidence about that gain.
+        saturated = result["peak_torque"] >= 0.98 * args.max_torque
+        result["saturated"] = saturated
+        print(f"  kp x{kp_scale:<5.2f} kd x{kd_scale:<5.2f}  "
+              f"step {amplitude:+.4f}  "
+              f"rise {rise}s  overshoot {result['overshoot']*100:5.1f}%  "
+              f"settle {settle}s  sse {result['steady_state_err_rev']:+.5f} rev  "
+              f"peak torque {result['peak_torque']:.2f}"
+              f"{'  SATURATED' if saturated else ''}")
 
     # Cheapest useful ranking: settle time among points that stay under the
     # overshoot budget.  Overshoot on a camera axis shows up directly in frame,
@@ -1014,7 +1350,13 @@ async def cmd_ki(controller, stream, args) -> dict:
             f"--ilimit takes either one value to apply to every point or one "
             f"per --ki ({len(args.ki)}); got {len(ilimits)}.")
 
+    ratio = float(await _read_conf(stream, "motor_position.rotor_to_output_ratio"))
     state = await controller.query()
+    # Alternating repeats keep this stage near where it started, but a ki that
+    # winds up drives past the target rather than to it, and an ilimit sized
+    # against a breakaway that has since risen can hold it there. Cap it.
+    excursion = _excursion(args, state.values[R.POSITION], ratio,
+                           None if ratio == 1.0 else 1.0 / ratio)
     print(f"=== ki === kp {kp} kd {kd}, step +/-{args.amplitude} output rev, "
           f"{args.repeats} repeats, ceiling {args.max_torque} Nm")
     print(f"position {state.values[R.POSITION]:+.6f}   "
@@ -1041,7 +1383,8 @@ async def cmd_ki(controller, stream, args) -> dict:
                 # Alternate, so the joint stays where it started.
                 amplitude = args.amplitude if repeat % 2 == 0 else -args.amplitude
                 steps.append(await _step(controller, 1.0, 1.0, amplitude,
-                                         args.settle_band, args.max_torque))
+                                         args.settle_band, args.max_torque,
+                                         excursion=excursion))
 
             arcmin_all = [_arcmin(s["steady_state_err_rev"]) for s in steps]
             arcmin_mean = sum(arcmin_all) / len(arcmin_all)
@@ -1151,6 +1494,26 @@ async def main() -> None:
                              f"default is {PROBE_MAX * 80:.0f} joint Nm. Set it "
                              "against what is bolted to the output, not against "
                              "the motor")
+    # Top level for the same reason --probe-max is: `sweep` runs `check`'s
+    # probes and `ki` closes a loop, so all three move the joint and all three
+    # have to answer to one budget.
+    parser.add_argument("--max-excursion", type=float, default=None,
+                        help="DEGREES at the joint that a stage may walk from "
+                             "the pose it starts in, before it aborts. "
+                             "Defaults to half the joint's travel from "
+                             "config.py (surveyed where a survey exists). 0 "
+                             "disables the cap, which is what a joint that can "
+                             "spin freely wants; --bare is exempt already")
+    parser.add_argument("--probe-seconds", type=float, default=None,
+                        help="how long to hold each direction probe (s); "
+                             f"defaults to 2.0 geared, {BARE_PROBE_SECONDS} "
+                             "bare. Raise it on a joint whose inertia is the "
+                             "arm rather than a flange — a probe that runs out "
+                             "of time reads as one that never broke away")
+    parser.add_argument("--sim", action="store_true",
+                        help="run against sim.py — no bus, nothing moves. "
+                             "Rehearses the sequence and the guards, not the "
+                             "plant: the simulated gains are not the joint's")
     sub = parser.add_subparsers(dest="stage", required=True)
 
     p_caltable = sub.add_parser("caltable", help="offset-table harmonics; compare "
