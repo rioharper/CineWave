@@ -112,22 +112,30 @@ JOINT_DEFS = [
         "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
         "position_min": -0.0125,  # joint rev (±4.5°)
         "position_max": 0.0125,
-        # LOWERED 2026-08-15 from 0.25 (90°/s) for the travel survey. 90°/s is
-        # 10x J2's and 5x J3's on the joint that carries the whole arm, and it
-        # interacts badly with travel.py's lead clamp: LEAD_SECONDS 0.4 x 0.25
-        # lets the commanded target run 36° ahead of the joint, which is more
-        # than J1's whole travel. 0.025 matches J2, the other 80:1
-        # gravity-loaded joint.
+        # 2026-08-15: 0.25 (90°/s) -> 0.025 -> 0.1. The 0.025 was a bad middle
+        # step and the reason is worth keeping, because it is not obvious from
+        # the number: travel.py's lead clamp is LEAD_SECONDS x velocity_limit,
+        # so slowing the joint also shortens how far the commanded target may
+        # lead it. At 0.025 that is 3.6°, barely two jog steps, and holding a
+        # key stutters against "let the joint catch up" instead of jogging.
+        #
+        # A velocity limit is therefore not only a speed — on this joint it
+        # also sets how usable manual jogging is. 0.1 gives a 14.4° lead, which
+        # holds a smooth jog, and 36°/s is still well under the 90°/s this
+        # started at.
+        #
+        # J2 and J3 are slower because they are gravity-loaded. The base is not:
+        # gravity contributes almost nothing about a vertical axis, which is the
+        # same fact that made friction the dominant term in its design torque.
         #
         # REVISIT once the survey has measured the real travel — that number is
         # what should set this, and until it exists any value here is a guess.
-        "velocity_limit": 0.025,  # joint rev/s = 9°/s
+        "velocity_limit": 0.1,    # joint rev/s = 36°/s
         "accel_limit": 0.5,       # joint rev/s²
-        # Lowered with it. A slew_rate above velocity_limit lets the commanded
-        # target outrun the joint it is commanding, which is the gap travel.py's
-        # lead clamp exists to close and which J2 (0.01875 against 0.025) and J3
-        # (0.025 against 0.05) both avoid by construction.
-        "slew_rate": 0.01875,     # joint rev/s — same as J2, same reduction
+        # Kept at half the velocity limit. A slew_rate above velocity_limit lets
+        # the commanded target outrun the joint it is commanding, which J2
+        # (0.01875 against 0.025) and J3 (0.025 against 0.05) both avoid.
+        "slew_rate": 0.05,        # joint rev/s
         "needs_homing": False,
     },
     {
