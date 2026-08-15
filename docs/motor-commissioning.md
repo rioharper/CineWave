@@ -817,6 +817,68 @@ It refuses to touch a joint with `needs_homing: True`.  Two zeroing mechanisms o
 axis means whichever ran last wins, silently, and where a hard stop exists it is the
 better reference.
 
+### A survey heats the joint, and it heats it doing the necessary part
+
+Found 2026-08-15 surveying J1: the board went **26 → 55 °C** in one session.
+Nothing was wrong.  A survey's whole job is to find where the machine stops,
+which means pushing into it, and pushing into something that will not move is
+the most thermally expensive thing these joints do:
+
+```
+target sits ahead of a joint that cannot follow
+  -> kp x error saturates
+  -> the servo holds `max_torque` with NOTHING MOVING
+```
+
+At J1's ceiling of 50 Nm that is 21.8 A through 0.0539 Ω = **26 W into the
+windings, continuously, at a standstill.**  Lower the ceiling and it falls
+fast, because dissipation goes as the square:
+
+| ceiling | current | winding dissipation |
+|---|---|---|
+| 60 Nm | 26.1 A | 36.8 W |
+| 50 Nm | 21.8 A | 25.6 W |
+| **40 Nm** | 17.4 A | **16.4 W** |
+
+**Use the lowest ceiling that still clears breakaway.**  On J1 that is ~40 Nm
+against a 24-32 Nm breakaway, and it costs 36% less heat than 50.
+
+### The derate makes it a feedback loop, which is what makes it feel like a fault
+
+`servo.temperature_margin` is 25 and `servo.fault_temperature` is 75, so the
+controller **starts derating available torque at 50 °C**.  On a joint whose
+breakaway is 24-32 Nm that is close to the edge already, so:
+
+> the board warms past 50 → the torque ceiling falls toward the friction → the
+> joint gets sticky → the operator pushes harder → it heats faster
+
+A session that gets *worse the longer it runs* is this, not the mechanism.  By
+about 65 °C the derated ceiling is under breakaway and the joint stops moving
+at all — which reads exactly like a seized drive and is not one.
+
+**The temperature being watched is the CONTROLLER BOARD.**
+`servo.enable_motor_temperature` is 0 on every joint here and
+`servo.motor_fault_temperature` is `nan`, so no winding thermistor is fitted.
+A high board reading is evidence; a low one is not reassurance.
+
+### `travel.py` now relieves a confirmed stall instead of leaning on it
+
+`mark()` has always dropped the target onto the joint — but that only helps
+once you have decided this *is* the end.  The heat is spent before that, while
+you are finding out.
+
+So a confirmed stall (`STALL_DWELL` of no motion with the torque up) now drops
+the target onto the joint by itself, and refuses to be pushed the same way
+again for `STALL_RELIEF_COOLDOWN`.  Jogging *away* is always allowed — refusing
+that would trap the operator against the thing they just found.  A continuous
+lean becomes a bounded pulse, and the operator keeps the decision about what
+counts as the end; they just stop paying for it in watts while they make it.
+
+`servo.max_current_A` is also worth capping per joint.  It arrives at **100 A**,
+which permits 539 W of winding dissipation and 230 Nm at an 80:1 joint —
+neither of which this machine has any use for.  J1 is set to 35 A, which still
+allows 80 Nm, 34% over its design torque.
+
 ### The two questions are one question
 
 A travel limit is measured **from** a pose.  If that pose cannot be found again, the

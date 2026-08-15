@@ -421,6 +421,52 @@ async def _survey(motor_id: int, **kwargs) -> travel.JogSession:
         await session.close()
 
 
+def test_travel_stall_relieves_instead_of_leaning():
+    """Pushing into the end of travel must not hold full torque indefinitely.
+
+    This is the survey's dominant heat source and it is spent in the one place
+    a survey has to go: into the limit. The target sits ahead of a joint that
+    cannot follow, kp x error saturates, and the servo holds max_torque with
+    nothing moving — 26 W into J1's windings. The board reached 55 C during a
+    real survey, past the 50 C where the controller starts derating torque, so
+    the joint gets stickier the longer you lean and the natural response is to
+    lean harder.
+    """
+    sim.reset()
+    motor_id = 1
+    controller = moteus.Controller(id=motor_id)
+    session = travel.JogSession(controller, moteus.Stream(controller),
+                                joint_def(motor_id), step=0.002, excursion=0.25)
+
+    async def drive_into_the_stop():
+        await session.open()
+        try:
+            deadline = time.monotonic() + 25.0
+            while not session.stalled and time.monotonic() < deadline:
+                session.nudge(+1)
+                await session.tick()
+                await asyncio.sleep(travel.LOOP_PERIOD)
+            assert session.stalled, "never reached the simulated end of travel"
+
+            # The relief runs in the same tick that confirms the stall.
+            leaning = session.target - session.position
+            refusal = session.nudge(+1)
+            return leaning, refusal
+        finally:
+            await session.close()
+
+    leaning, refusal = asyncio.run(drive_into_the_stop())
+
+    assert abs(leaning) < 1e-9, (
+        f"still leaning {leaning:+.5f} rev on the limit after the stall was "
+        f"confirmed — that following error is what saturates the torque")
+    assert refusal and "STALLED" in refusal, (
+        f"a push straight back into the confirmed stall was allowed: {refusal}")
+    # Getting OFF the limit is always allowed — refusing that would trap the
+    # operator against the thing they just found.
+    assert session.nudge(-1) is None, "jogging away from the stall was refused"
+
+
 def test_travel_survey_finds_the_end_of_travel():
     """A joint with no hard stop gets its travel measured by being driven to
     each end of the machine — which is all `survey` is."""

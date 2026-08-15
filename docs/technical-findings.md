@@ -1270,6 +1270,13 @@ next actions.
 | 2026-08-15 | J1 `ki 30000` at `ki/kp` 1.17 overshot **0.71%** where J2 at the identical ratio overshot 0% — the ratio ports approximately, not exactly |
 | 2026-08-15 | **J1 tuned: kp 25600 / kd 320 / ki 25000 / ilimit 45 → 1.91′ resting, 0.00% overshoot**, written to flash |
 | 2026-08-15 | **J1 complete through §4 step 12.** J1-J3 all now await only the travel survey |
+| 2026-08-15 | J1 survey jog was stick-slipping: the 0.36° default step sits inside the 0.45° `breakaway/kp` deadband |
+| 2026-08-15 | Slowing J1 to 9°/s also cut travel.py's lead clamp to 3.6° — a velocity limit sets jog usability, not just speed |
+| 2026-08-15 | **Survey took J1's board 26 → 55 °C**, past the 50 °C where `temperature_margin` starts derating torque |
+| 2026-08-15 | Root cause: leaning on an end of travel holds `max_torque` with nothing moving — 26 W at a 50 Nm ceiling |
+| 2026-08-15 | `travel.py` now relieves a confirmed stall and refuses to be pushed back into it for 1.2 s |
+| 2026-08-15 | `TEMP_ABORT` 70 → 85, worth 5 °C not 15: `servo.fault_temperature` is 75 and faults first |
+| 2026-08-15 | `servo.max_current_A` 100 → 35 on J1 — 100 A permitted 539 W and 230 Nm, neither of any use |
 | 2026-08-15 | J1's tuned config written to flash and verified by readback |
 | 2026-08-15 | **J4 moved out of the active JOINT_DEFS** — ratio 1.0 with no capstan made the whole arm uncommandable |
 | 2026-08-15 | **Finding 20 resolved**: `zero_residual` recorded in the survey, everything downstream moved into the controller's frame |

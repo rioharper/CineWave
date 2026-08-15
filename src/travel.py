@@ -139,6 +139,25 @@ STALL_DWELL = 0.4
 STALL_VELOCITY_FRACTION = 0.05    # of the joint's own velocity_limit
 STALL_TORQUE_FRACTION = 0.80      # of the commanded ceiling
 
+# What a confirmed stall costs, and why the tool now backs off on its own.
+#
+# A survey spends most of its time doing the one thing that heats these joints:
+# pushing into an end of travel.  The target sits ahead of a joint that cannot
+# follow, kp x error saturates, and the servo holds `max_torque` for as long as
+# the operator keeps pressing.  On J1 that is 21.8 A through 0.0539 ohm — about
+# 26 W into the windings, continuously, with the joint stationary.  Measured
+# 2026-08-15: the board went from 26 C to over 55 C during a single survey, and
+# `servo.temperature_margin` starts derating torque at 50 C, so the joint gets
+# STICKIER the longer you lean on it and the natural response is to lean harder.
+#
+# `mark()` has always dropped the target onto the joint, but that only helps
+# once you have decided this IS the end.  The heat is spent before that, while
+# you are finding out.  So a confirmed stall now relieves itself, and refuses to
+# be pushed the same way again for a moment — turning a continuous lean into a
+# bounded pulse.  The operator keeps the decision; they just stop paying for it
+# in watts while they make it.
+STALL_RELIEF_COOLDOWN = 1.2       # s of refusal in the stalled direction
+
 # Marking zero and then finishing in the same place is the normal path, so the
 # survey takes the opportunity to zero the joint there and then.  This is how
 # close "the same place" has to be.
@@ -200,6 +219,8 @@ class JogSession:
         self.paused = False
         self.stalled = False
         self._stall_since: Optional[float] = None
+        self._relief_until = 0.0
+        self._relief_direction = 0
         # Has this joint gone anywhere at all? A survey where it never did is
         # a survey of the torque ceiling, not of the joint (see §4b breakaway).
         self.moved = False
@@ -261,6 +282,23 @@ class JogSession:
         self._ingest(state)
         self._guard(state)
         self._track_stall()
+        self._relieve_if_stalled()
+
+    def _relieve_if_stalled(self) -> None:
+        """Stop leaning on whatever the joint has run into.
+
+        Dropping the target onto the joint takes the following error to zero,
+        which takes the commanded torque with it.  Nothing moves — the joint is
+        already not moving, which is what "stalled" means — so this costs the
+        operator nothing except that the next push has to be deliberate.
+        """
+        if not self.stalled:
+            return
+        lean = self.target - self.position
+        if lean:
+            self._relief_direction = 1 if lean > 0 else -1
+            self._relief_until = time.monotonic() + STALL_RELIEF_COOLDOWN
+        self.halt()
 
     def _ingest(self, state) -> None:
         values = state.values
@@ -324,6 +362,15 @@ class JogSession:
         """Move the target one step. Returns a refusal message, or None."""
         if self.paused:
             return "faulted — press c to clear first"
+
+        # Refuse to be pushed straight back into a confirmed stall. Jogging the
+        # other way is always allowed: that is how you get off a limit.
+        if (direction == self._relief_direction
+                and time.monotonic() < self._relief_until):
+            return ("STALLED — holding here costs 26 W with the joint not "
+                    "moving. Press again in a moment to creep further, or jog "
+                    "the other way.")
+
         proposed = self.target + math.copysign(self.step, direction)
 
         if abs(proposed) > self.excursion:
