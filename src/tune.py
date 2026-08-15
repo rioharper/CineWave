@@ -11,6 +11,7 @@ you can stop between them and look at the machine:
     python3 tune.py --id 1 check        # gates 1-3: fault, direction, breakaway
     python3 tune.py --id 1 ratio        # set rotor_to_output_ratio + servopos
     python3 tune.py --id 1 sweep        # step-response sweep over kp/kd
+    python3 tune.py --id 1 ki           # resting error vs overshoot over ki
     python3 tune.py --id 1 write        # persist whatever is staged in RAM
 
 Nothing here writes flash except `write`.  Every other stage stages values in
@@ -56,8 +57,25 @@ R = moteus.Register
 # this is the frame that stays meaningful across joints and across `ratio`.
 PROBE_STEP = 0.005        # rotor Nm increment while hunting for breakaway
 PROBE_DWELL = 0.30        # s to hold each increment
-PROBE_MAX = 0.60          # rotor Nm ceiling for the hunt
 PROBE_MOVE = 0.05         # rotor rev of motion that counts as "it broke away"
+
+# Rotor Nm ceiling for the breakaway hunt -- the DEFAULT, overridable with
+# --probe-max, because the right value is a property of what is bolted to the
+# output and not of the motor.
+#
+# 0.60 was chosen against a bare output flange, where the only thing the ramp
+# can hurt is the drive.  Through a reduction it is not a small number: at 80:1
+# it is 48 Nm at the joint, which is 1.6x J1's 30 Nm design torque and 0.8x
+# J2's 60.  The same constant is therefore safe on one joint and past the
+# structural limit on another, and nothing in the rotor frame says so -- this
+# is §4b's "state which frame you mean" as a live hazard rather than a
+# reporting preference.
+#
+# It stays 0.60 so J2's and J3's recorded numbers remain reproducible.  What
+# changes is that `check` now prints the ceiling in BOTH frames before it ramps,
+# so the operator sees the joint-side figure next to the joint's design torque
+# instead of having to divide by N in their head.
+PROBE_MAX = 0.60
 
 # A bare rotor has no transmission to push through, so it needs a fraction of
 # the torque and moves far more per unit of it -- J1 bare spun 2.76 rev on
@@ -66,11 +84,38 @@ PROBE_MOVE = 0.05         # rotor rev of motion that counts as "it broke away"
 # 0.05 Nm is not reliably above mj5208 cogging -- measured on J1, a probe from
 # inside a detent moved 0.016 rev and proved nothing, while the other direction
 # broke away cleanly from the same spot.  0.10 escapes it from any position.
+# Offset-table harmonic acceptance, as total RSS over k=1..7 in MECHANICAL
+# degrees.  §8's two magnet tests -- the hand-turn span and the run-to-run
+# table diff -- both ask only whether the magnet MOVES, because both were
+# derived from J1, where it was loose.  A magnet that is rigidly bonded but
+# tilted, off-axis, or at the wrong air gap passes both: it reproduces its
+# table perfectly, and the table is wrong.  This is the gate for that.
+#
+# Measured population, total RSS in mechanical degrees:
+#     J3, healthy          0.45
+#     J2, healthy          1.20
+#     J4, misaligned      11.79      <- k=2 alone was 11.3
+#
+# 2.5 sits ~2x above the worst healthy joint and ~4.7x below the observed
+# fault, which is the widest separation the population supports.  It is a
+# property of the motor and its magnet, not of the joint, so one number covers
+# every axis -- the reduction changes only how much of it reaches the output.
+HARMONIC_LIMIT_DEG_MECH = 2.5
+
 BARE_PROBE_TORQUE = 0.10
 BARE_PROBE_SECONDS = 1.0
 # Stop the bare probe once it has turned this far -- enough to read the sign
 # unambiguously, short of the speeds a free rotor reaches in a full second.
 BARE_STOP_AFTER_REV = 0.5
+# A probe must start from rest, and on a bare rotor that is not a matter of
+# waiting a moment.  `set_stop` freewheels, and a free mj5208 carries 10-14
+# rotor rev/s out of a 0.10 Nm probe -- so a fixed settle lets the NEXT probe
+# start against a rotor still moving the other way, and the second direction
+# reads slow.  That is a probe-order artifact wearing a plant asymmetry's
+# clothes: measured on J4 as 1.45x, and 1.03x once the rotor genuinely stops
+# (Finding 18).  Wait on the velocity, not on a timer.
+REST_VELOCITY_ROTOR = 0.05    # rotor rev/s that counts as stopped
+REST_TIMEOUT = 10.0           # s before giving up on it ever stopping
 # Same idea through a transmission.  Generous next to PROBE_MOVE so the sign is
 # never in doubt, but still a hard stop -- a healthy 80:1 drive turns 2 rotor
 # rev into 0.025 output rev, so this costs nothing and bounds the speed.
@@ -212,6 +257,31 @@ async def _guard(state, what: str) -> None:
         raise RuntimeError(f"{what}: {values[R.TEMPERATURE]:.0f} C")
 
 
+async def _wait_for_rest(controller, frame: _Frame) -> float:
+    """Block until the rotor has actually stopped.  Returns the final speed.
+
+    Every open-loop probe assumes it starts from rest, and reports mean
+    velocity over a fixed distance -- so a rotor that is still coasting when
+    the probe begins makes that direction look weak.  Nothing in the telemetry
+    says so, because the probe measures its own displacement from wherever it
+    started.  See Finding 18 and REST_VELOCITY_ROTOR.
+    """
+    deadline = time.monotonic() + REST_TIMEOUT
+    while True:
+        state = await controller.query()
+        speed = abs(frame.to_rotor_rev(state.values[R.VELOCITY]))
+        if speed <= REST_VELOCITY_ROTOR:
+            return speed
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"ROTOR WILL NOT STOP: still turning at {speed:.2f} rotor rev/s "
+                f"after {REST_TIMEOUT:.0f} s of `set_stop`. A probe started here "
+                "would measure the coast, not the plant. Check that nothing is "
+                "driving the shaft and that the axis is not back-driven by "
+                "gravity.")
+        await asyncio.sleep(0.05)
+
+
 async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
                      stop_after_rev: float | None = None):
     """Hold a feedforward torque with no position or velocity feedback.
@@ -228,7 +298,9 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
     needs a fraction of a revolution.
     """
     await controller.set_stop()
-    await asyncio.sleep(0.3)
+    # Wait on the rotor, not on a timer -- a fixed sleep is what made J4 read
+    # 1.45x asymmetric when it was 1.03x (Finding 18).
+    await _wait_for_rest(controller, frame)
     state = await controller.query()
     start = state.values[R.POSITION]
     velocities, currents = [], []
@@ -253,7 +325,8 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
             break
         await asyncio.sleep(0.01)
     await controller.set_stop()
-    await asyncio.sleep(0.3)
+    # Leave the rotor at rest for whatever probes next, not just for this one.
+    await _wait_for_rest(controller, frame)
     return {
         "torque": torque,
         "net_rev": frame.to_rotor_rev(last - start),
@@ -264,11 +337,12 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
     }
 
 
-async def _breakaway(controller, sign: int, frame: _Frame) -> float | None:
+async def _breakaway(controller, sign: int, frame: _Frame,
+                     probe_max: float = PROBE_MAX) -> float | None:
     """Ramp open-loop torque until the output moves.
 
     Returns the breakaway torque in ROTOR Nm, or None if it never moved within
-    PROBE_MAX.  All thresholds here are rotor-referenced; `frame` puts them in
+    `probe_max`.  All thresholds here are rotor-referenced; `frame` puts them in
     whatever units the controller currently wants.
     """
     await controller.set_stop()
@@ -276,7 +350,7 @@ async def _breakaway(controller, sign: int, frame: _Frame) -> float | None:
     state = await controller.query()
     start = state.values[R.POSITION]
     torque = 0.0
-    while torque < PROBE_MAX - 1e-9:
+    while torque < probe_max - 1e-9:
         torque += PROBE_STEP
         deadline = time.monotonic() + PROBE_DWELL
         while time.monotonic() < deadline:
@@ -284,7 +358,7 @@ async def _breakaway(controller, sign: int, frame: _Frame) -> float | None:
                 position=math.nan, velocity=0.0,
                 kp_scale=0.0, kd_scale=0.0,
                 feedforward_torque=frame.torque(sign * torque),
-                maximum_torque=frame.torque(PROBE_MAX + 0.05),
+                maximum_torque=frame.torque(probe_max + 0.05),
                 query=True)
             await _guard(state, "breakaway probe")
             moved = abs(frame.to_rotor_rev(state.values[R.POSITION] - start))
@@ -309,6 +383,12 @@ async def cmd_check(controller, stream, args) -> dict:
     if probe_torque is None:
         probe_torque = BARE_PROBE_TORQUE if bare else 0.35
     probe_seconds = BARE_PROBE_SECONDS if bare else 2.0
+    probe_max = args.probe_max
+    if probe_max <= PROBE_STEP:
+        raise RuntimeError(
+            f"--probe-max {probe_max} is at or under the {PROBE_STEP} Nm ramp "
+            "increment, so the hunt has nowhere to go and every site would "
+            "report 'no breakaway' -- which reads as binding (§7).")
 
     ratio = float(await _read_conf(stream, "motor_position.rotor_to_output_ratio"))
     pos_min = await _read_conf(stream, "servopos.position_min")
@@ -418,6 +498,11 @@ async def cmd_check(controller, stream, args) -> dict:
             "Pass --reduction N so breakaway can be reported in both frames.")
 
     print(f"\nbreakaway (reduction {reduction:g}:1)")
+    # The ceiling in both frames, before anything ramps.  A rotor-frame number
+    # says nothing about whether it is safe for what is bolted to the output --
+    # see PROBE_MAX.
+    print(f"  ceiling {probe_max:.3f} Nm at the rotor "
+          f"= {probe_max * reduction:.1f} Nm at the joint  (--probe-max)")
     samples = []
     for site in range(PROBE_SITES):
         if site:
@@ -425,17 +510,25 @@ async def cmd_check(controller, stream, args) -> dict:
             await _open_loop(controller, probe_torque, 0.4, frame,
                              GEARED_STOP_AFTER_REV)
         for sign in (1, -1):
-            torque = await _breakaway(controller, sign, frame)
+            torque = await _breakaway(controller, sign, frame, probe_max)
             label = "+" if sign > 0 else "-"
             if torque is None:
-                print(f"  site {site} {label}: no breakaway to {PROBE_MAX} Nm")
+                print(f"  site {site} {label}: no breakaway to {probe_max:.3f} Nm "
+                      f"at the rotor = {probe_max * reduction:.1f} Nm at the joint")
                 continue
             print(f"  site {site} {label}: {torque:.3f} Nm at rotor "
                   f"= {torque * reduction:.1f} Nm at output")
             samples.append(torque)
 
     if not samples:
-        raise RuntimeError(f"never broke away up to {PROBE_MAX} Nm")
+        # Two very different things end up here, and the ceiling is the cheap
+        # one to rule out first -- a --probe-max set below the drive's real
+        # breakaway is indistinguishable from a seized transmission (§7).
+        raise RuntimeError(
+            f"never broke away up to {probe_max:.3f} Nm at the rotor "
+            f"= {probe_max * reduction:.1f} Nm at the joint. Either the joint "
+            "is genuinely stuck, or the ceiling is under its breakaway -- "
+            "raise --probe-max before concluding anything mechanical.")
     low, high = min(samples), max(samples)
     spread = high / low if low > 0 else float("inf")
     print(f"  {len(samples)} probes: {low:.3f}-{high:.3f} Nm at rotor "
@@ -535,9 +628,20 @@ async def cmd_caltable(controller, stream, args) -> dict:
                               near-constant offset between them with the ripple
                               shape preserved means the table was displaced, not
                               corrupted -- the magnet moved (§8).
-      is it centred?          harmonic 1, converted to mechanical degrees and
-                              divided by the joint's reduction, against the
-                              joint's arcmin budget.
+      is it mounted well?     total harmonic content in mechanical degrees,
+                              gated against HARMONIC_LIMIT_DEG_MECH.  A bonded
+                              magnet can still be tilted or off-axis, and the
+                              bonded/moved test above cannot see that at all.
+
+    The two questions are independent, and J4 is why they are both here: it
+    passed the bond test at a shift/scatter ratio of 0.17 (J1's loose magnet was
+    15) while carrying 11.8 deg of harmonic content, 10x the worst healthy
+    joint.  Which harmonic dominates says which way it is mounted wrong:
+
+      k=1 dominant    magnet off the AXIS OF ROTATION -- eccentricity.
+      k>=2 dominant   the sensor's quadrature channels are unbalanced in gain
+                      or off 90 deg in phase, which is what a TILTED magnet or
+                      a wrong AIR GAP presents as.
     """
     await controller.set_stop()
     poles = int(float(await _read_conf(stream, "motor.poles")))
@@ -555,9 +659,27 @@ async def cmd_caltable(controller, stream, args) -> dict:
         note = "  <- eccentricity" if k == 1 else ""
         print(f"  k={k}   {amp_elec:7.4f} rad = {amp_deg:6.3f} deg{joint}{note}")
 
+    # Total content, RSS over the harmonics.  Each is an independent error
+    # mechanism, so they add in quadrature rather than linearly, and the total
+    # is what the joint actually sees.
+    total_elec = math.hypot(*[amp for _, amp, _ in harmonics])
+    total_deg = math.degrees(total_elec / pole_pairs)
+    dominant_k, dominant_elec, _ = max(harmonics, key=lambda h: h[1])
+    at_joint = "".join(f"{total_deg * 60 / n:9.2f}'" for n in args.reductions)
+    print(f"\ntotal (RSS)  {total_elec:7.4f} rad = {total_deg:6.3f} deg{at_joint}")
+    print(f"  dominant harmonic k={dominant_k} ({dominant_elec:.4f} rad)"
+          f" -- {'off-axis / eccentric' if dominant_k == 1 else 'tilt or air gap'}")
+    print("  reference: J3 0.45 deg, J2 1.20 deg healthy; J4 misaligned 11.79 deg")
+
     result = {"mean": mean, "pole_pairs": pole_pairs, "table": table,
               "harmonics": [{"k": k, "rad_elec": a, "deg_mech": d}
-                            for k, a, d in harmonics]}
+                            for k, a, d in harmonics],
+              "total_rad_elec": total_elec, "total_deg_mech": total_deg,
+              "dominant_k": dominant_k}
+
+    # Collected rather than raised as they are found, so that every gate gets
+    # to report and the table still gets saved.  A magnet can fail both.
+    failures: list[str] = []
 
     if args.compare:
         with open(args.compare) as handle:
@@ -579,16 +701,43 @@ async def cmd_caltable(controller, stream, args) -> dict:
         # scatter around it is the signature of rigid-body displacement rather
         # than measurement noise.
         if abs(shift) > args.max_shift:
-            raise RuntimeError(
+            failures.append(
                 f"MAGNET MOVED: {shift_mech:.2f} deg between calibrations "
                 f"({abs(shift):.3f} rad elec > {args.max_shift} limit). The bond "
                 "is not holding. Re-seat and re-bond before going further -- see §8.")
-        print(f"  OK: under the {args.max_shift} rad limit, magnet held position")
+        else:
+            print(f"  OK: under the {args.max_shift} rad limit, magnet held position")
 
+    # Deliberately NOT conditional on --compare.  It needs only the live table,
+    # and it is the check that would have caught J4 on the first calibration
+    # rather than after three of them plus a population comparison by hand.
+    if args.max_harmonic_deg > 0:
+        if total_deg > args.max_harmonic_deg:
+            hint = ("the magnet is off the axis of rotation -- recentre it"
+                    if dominant_k == 1 else
+                    "the magnet is tilted or the air gap is wrong -- check that it "
+                    "sits flat and that the gap is in the 1.5-2.5 mm band")
+            failures.append(
+                f"MAGNET MISALIGNED: {total_deg:.2f} deg of harmonic content "
+                f"(limit {args.max_harmonic_deg:.2f}), dominated by k={dominant_k}, so "
+                f"{hint}. Note this is NOT the loose-magnet fault: the bond can be "
+                "perfect and this still fails, so a passing --compare does not clear "
+                "it. Through this joint's reduction it is "
+                + " / ".join(f"{total_deg * 60 / n:.1f}' at {n:g}:1"
+                             for n in args.reductions) + " (§8).")
+        else:
+            print(f"\n  OK: {total_deg:.2f} deg harmonic content, under the "
+                  f"{args.max_harmonic_deg:.2f} deg limit")
+
+    # Saved before any raise: a table that fails a gate is precisely the one
+    # worth keeping as evidence, and re-reading it costs another calibration.
     if args.save:
         with open(args.save, "w") as handle:
             json.dump(result, handle, indent=2)
         print(f"\nwrote {args.save}")
+
+    if failures:
+        raise RuntimeError("\n\n".join(failures))
     return result
 
 
@@ -800,6 +949,171 @@ async def cmd_sweep(controller, stream, args) -> dict:
     return {"results": results, "best": best}
 
 
+def _arcmin(rev: float) -> float:
+    """Output revolutions to arcmin at the joint."""
+    return abs(rev) * 360.0 * 60.0
+
+
+async def cmd_ki(controller, stream, args) -> dict:
+    """Step `ki`/`ilimit` and report resting error and overshoot at each point.
+
+    Separate from `sweep` because moteus has no `ki_scale`.  kp and kd can be
+    scaled per-command, which is what lets `sweep` run 15 points without
+    touching config; ki and ilimit exist only in config, so every point here
+    costs a `conf set`.  RAM only -- a power cycle is still the undo.
+
+    What the study is for, in the order the findings landed:
+
+      resting error   friction leaves a deadband of breakaway/kp that kp only
+                      divides.  ki removes it outright -- J1 12.88' -> 0.68',
+                      J2 14.20' -> 0.68' (§4b).
+      ilimit          has to CLEAR breakaway or the integrator cannot reach far
+                      enough to break stiction.  Measured on J2: ilimit 20
+                      against a 21.6 Nm breakaway cost 3.9x the resting error,
+                      while 35 / 50 / 70 were indistinguishable.  It is a
+                      threshold, not a gradient -- clear breakaway and stop.
+      overshoot       the cost.  It scales with ki/kp, not with ki, which is why
+                      J2's ki 30000 was clean at kp 25600 (ratio 1.17) and gave
+                      3.8% on J3 at kp 12800 (ratio 2.34).  **ki does not port
+                      between joints; ki/kp does** -- so this prints the ratio
+                      beside every row.
+
+    Two departures from how J2's and J3's tables were taken, both because those
+    were bare flanges and this joint is on the arm:
+
+      the sign alternates between repeats, so the joint oscillates about its
+      start pose instead of walking off it -- `_step` commands `start +
+      amplitude` and never returns, so N same-signed points drift N*amplitude.
+      On a surveyed joint that drift is spent out of the travel budget.
+
+      peak torque and saturation are recorded per point.  The integrator adds
+      torque on top of kp*error, so a ki that helps the resting error can put
+      the point into the ceiling, and a saturated row says nothing about the
+      gain (§5).
+
+    Assumes `check` has passed on this power cycle: this closes a position loop,
+    and the whole reason for the gate is that an inverted plant makes that
+    positive feedback.
+    """
+    kp = float(await _read_conf(stream, "servo.pid_position.kp"))
+    kd = float(await _read_conf(stream, "servo.pid_position.kd"))
+    was_ki = await _read_conf(stream, "servo.pid_position.ki")
+    was_ilimit = await _read_conf(stream, "servo.pid_position.ilimit")
+
+    if kp <= 0:
+        raise RuntimeError(
+            f"servo.pid_position.kp is {kp}: with no proportional term there is "
+            "no deadband for ki to remove, and ki/kp -- the quantity that ports "
+            "between joints -- is undefined. Run `sweep` and choose kp first.")
+
+    ilimits = args.ilimit
+    if len(ilimits) == 1:
+        ilimits = ilimits * len(args.ki)
+    elif len(ilimits) != len(args.ki):
+        raise RuntimeError(
+            f"--ilimit takes either one value to apply to every point or one "
+            f"per --ki ({len(args.ki)}); got {len(ilimits)}.")
+
+    state = await controller.query()
+    print(f"=== ki === kp {kp} kd {kd}, step +/-{args.amplitude} output rev, "
+          f"{args.repeats} repeats, ceiling {args.max_torque} Nm")
+    print(f"position {state.values[R.POSITION]:+.6f}   "
+          f"bus {state.values[R.VOLTAGE]:.2f} V   "
+          f"{state.values[R.TEMPERATURE]:.0f} C")
+    print(f"restoring ki {was_ki} / ilimit {was_ilimit} when done")
+    print("this closes a position loop -- `check` must have passed on this "
+          "power cycle\n")
+
+    results = []
+    try:
+        for ki, ilimit in zip(args.ki, ilimits):
+            # An ilimit with no ki does nothing; recording it as anything else
+            # makes the row look like it tested a limit that was never in play.
+            if ki == 0:
+                ilimit = 0
+            await stream.command(
+                f"conf set servo.pid_position.ki {ki}\n".encode())
+            await stream.command(
+                f"conf set servo.pid_position.ilimit {ilimit}\n".encode())
+
+            steps = []
+            for repeat in range(args.repeats):
+                # Alternate, so the joint stays where it started.
+                amplitude = args.amplitude if repeat % 2 == 0 else -args.amplitude
+                steps.append(await _step(controller, 1.0, 1.0, amplitude,
+                                         args.settle_band, args.max_torque))
+
+            arcmin_all = [_arcmin(s["steady_state_err_rev"]) for s in steps]
+            arcmin_mean = sum(arcmin_all) / len(arcmin_all)
+            overshoot_max = max(s["overshoot"] for s in steps)
+            peak_torque = max(s["peak_torque"] for s in steps)
+            rises = [s["rise_s"] for s in steps if s["rise_s"] is not None]
+            saturated = peak_torque >= 0.98 * args.max_torque
+            row = {
+                "ki": ki,
+                "ilimit": ilimit,
+                "ki_over_kp": ki / kp if kp else None,
+                "amplitude": args.amplitude,
+                "repeats": args.repeats,
+                "arcmin_all": arcmin_all,
+                "arcmin_mean": arcmin_mean,
+                "overshoot_max": overshoot_max,
+                "rise_s_mean": sum(rises) / len(rises) if rises else None,
+                "peak_torque": peak_torque,
+                "saturated": saturated,
+                "steps": steps,
+            }
+            results.append(row)
+            rise = f"{row['rise_s_mean']:.3f}" if row["rise_s_mean"] else "  -  "
+            print(f"  ki {ki:<7g} ilimit {ilimit:<5g} ki/kp {row['ki_over_kp']:5.2f}  "
+                  f"resting {arcmin_mean:6.2f}' "
+                  f"({min(arcmin_all):.2f}-{max(arcmin_all):.2f})  "
+                  f"overshoot {overshoot_max*100:5.2f}%  rise {rise}s  "
+                  f"peak {peak_torque:.1f} Nm"
+                  f"{'  SATURATED' if saturated else ''}")
+    finally:
+        # Leave the controller in the state it was found in, including after an
+        # abort -- a half-applied ki is the kind of thing that then goes to
+        # flash on somebody else's `write`.
+        await controller.set_stop()
+        await stream.command(
+            f"conf set servo.pid_position.ki {was_ki}\n".encode())
+        await stream.command(
+            f"conf set servo.pid_position.ilimit {was_ilimit}\n".encode())
+
+    # Rank on resting error, but only among points that stay inside the
+    # overshoot budget: overshoot on a camera axis shows up directly in frame,
+    # so it is a constraint and not something to trade against accuracy.  J2
+    # rejected ki 100000 on 0.7% despite it having the better number.
+    usable = [r for r in results
+              if r["overshoot_max"] <= args.max_overshoot and not r["saturated"]]
+    best = min(usable, key=lambda r: r["arcmin_mean"]) if usable else None
+    if best:
+        print(f"\nbest under {args.max_overshoot*100:.0f}% overshoot: "
+              f"ki {best['ki']:g} ilimit {best['ilimit']:g} "
+              f"-> {best['arcmin_mean']:.2f}' resting, "
+              f"{best['overshoot_max']*100:.2f}% overshoot")
+        print(f"  ki/kp {best['ki_over_kp']:.2f} is the quantity that ports to "
+              "another joint -- carry the ratio, not the ki")
+    else:
+        rejected = sum(1 for r in results if r["overshoot_max"] > args.max_overshoot)
+        print(f"\nno usable point -- {rejected} over the overshoot budget, "
+              f"{sum(1 for r in results if r['saturated'])} torque saturated")
+
+    # The threshold this study exists to find: the point where ilimit stops
+    # clearing breakaway.  Only sayable if the rows differ in ilimit.
+    if len({r["ilimit"] for r in results if r["ki"]}) > 1:
+        print("  rows differ in ilimit -- compare them against the measured "
+              "breakaway from `check`, not against each other (§4b)")
+
+    if args.out:
+        with open(args.out, "w") as handle:
+            json.dump({"base_kp": kp, "base_kd": kd, "results": results},
+                      handle, indent=2)
+        print(f"wrote {args.out}")
+    return {"results": results, "best": best}
+
+
 async def cmd_write(controller, stream, args) -> dict:
     """Persist staged RAM config to flash.
 
@@ -827,6 +1141,16 @@ async def main() -> None:
     parser.add_argument("--probe-torque", type=float, default=None,
                         help="open-loop torque for the direction check (Nm); "
                              f"defaults to 0.35 geared, {BARE_PROBE_TORQUE} bare")
+    # Top level rather than on `check`, because `sweep` runs the same gate and
+    # must respect the same ceiling -- a sweep that probes harder than the
+    # operator allowed is the flag not working.
+    parser.add_argument("--probe-max", type=float, default=PROBE_MAX,
+                        help="ROTOR Nm ceiling for the breakaway hunt "
+                             f"(default {PROBE_MAX}). Through a reduction this "
+                             "is N times larger at the joint -- at 80:1 the "
+                             f"default is {PROBE_MAX * 80:.0f} joint Nm. Set it "
+                             "against what is bolted to the output, not against "
+                             "the motor")
     sub = parser.add_subparsers(dest="stage", required=True)
 
     p_caltable = sub.add_parser("caltable", help="offset-table harmonics; compare "
@@ -839,6 +1163,13 @@ async def main() -> None:
     p_caltable.add_argument("--reductions", type=float, nargs="+",
                             default=[80.0, 5.0, 1.0],
                             help="reductions to project the error through")
+    p_caltable.add_argument("--max-harmonic-deg", type=float,
+                            default=HARMONIC_LIMIT_DEG_MECH,
+                            help="total harmonic content allowed, MECHANICAL "
+                                 "degrees RSS over k=1..7. Catches a magnet "
+                                 "that is bonded but tilted / off-axis / at the "
+                                 "wrong air gap, which --compare cannot see. "
+                                 "0 disables")
     p_caltable.add_argument("--save", help="write the table + harmonics as JSON")
 
     p_encoder = sub.add_parser("encoder", help="hand-turn test: does the encoder "
@@ -885,6 +1216,30 @@ async def main() -> None:
                          help="fraction of the step counted as settled")
     p_sweep.add_argument("--out", help="write sweep results as JSON")
 
+    p_ki = sub.add_parser("ki", help="step ki/ilimit; resting error vs overshoot")
+    p_ki.add_argument("--ki", type=float, nargs="+",
+                      default=[0, 10000, 30000, 100000],
+                      help="ki values to step through")
+    p_ki.add_argument("--ilimit", type=float, nargs="+", required=True,
+                      help="one value for every point, or one per --ki. In the "
+                           "same units the controller is currently using (joint "
+                           "Nm once rotor_to_output_ratio is set). Must CLEAR "
+                           "the breakaway measured by `check` or the integrator "
+                           "cannot break stiction")
+    p_ki.add_argument("--amplitude", type=float, default=0.002,
+                      help="step size in output rev; the sign alternates "
+                           "between repeats so the joint does not walk")
+    p_ki.add_argument("--repeats", type=int, default=4,
+                      help="steps per point. One reading is not a measurement: "
+                           "J2 saw a single 11.42' outlier that did not "
+                           "reproduce in three further attempts")
+    p_ki.add_argument("--max-overshoot", type=float, default=0.05)
+    p_ki.add_argument("--max-torque", type=float, required=True,
+                      help="ceiling per step, same units as --ilimit")
+    p_ki.add_argument("--settle-band", type=float, default=0.02,
+                      help="fraction of the step counted as settled")
+    p_ki.add_argument("--out", help="write results as JSON")
+
     sub.add_parser("write", help="conf write + readback")
 
     args = parser.parse_args()
@@ -895,7 +1250,8 @@ async def main() -> None:
     try:
         handler = {"caltable": cmd_caltable, "encoder": cmd_encoder,
                    "check": cmd_check, "ratio": cmd_ratio,
-                   "sweep": cmd_sweep, "write": cmd_write}[args.stage]
+                   "sweep": cmd_sweep, "ki": cmd_ki,
+                   "write": cmd_write}[args.stage]
         await handler(controller, stream, args)
     except RuntimeError as exc:
         await controller.set_stop()

@@ -8,13 +8,15 @@ tests.py covers the moteus-free logic. This runs the *real* control loop from
 control.py against the simulator in sim.py, with no GUI and no hardware, and
 checks the things that used to need the arm attached: the startup handshake,
 hard-stop homing, slider slew limiting, the E-Stop re-sync, fault recovery,
-keyframe playback driving the joints, and travel.py's jog session finding the
-end of a joint's travel.
+keyframe playback driving the joints, travel.py's jog session finding the end
+of a joint's travel, and the boundary that keeps the stopless joints inside a
+survey once one exists.
 
-Takes ~20 s, most of it homing and playback running in real time.
+Takes ~2.5 min, most of it homing, playback and joints travelling in real time.
 """
 
 import asyncio
+import contextlib
 import sys
 import threading
 import time
@@ -323,10 +325,16 @@ def test_gamepad_mode_integrates_velocity():
             "J1 kept moving after the stick was released")
 
         # Travel limits still bind: J1 cannot be walked past position_max.
+        # JOINT_AXIS inverts left_x, so a stick held to -1.0 drives positive.
         rig.state.update_gamepad(left_x=-1.0)
         time.sleep(1.5)
         assert rig.joint(1).target_rev <= at(1, 1.0) + 1e-6, \
             "J1 walked past its limit"
+        # ...and it has to have got there. Without this the assertion above
+        # would pass just as well on a joint the stick never moved at all.
+        assert abs(rig.joint(1).target_rev - at(1, 1.0)) < 1e-6, (
+            f"the stick left J1 at {rig.joint(1).target_rev:+.5f}, short of "
+            f"position_max {at(1, 1.0):+.5f} — nothing here was clamped")
 
 
 # ─── travel.py ───────────────────────────────────────────────────────────────
@@ -482,6 +490,237 @@ def test_travel_zero_gates_startup():
                 f"travel.py established on the mark")
     finally:
         calibration.reload()
+
+
+# ─── The boundary check on the stopless joints ───────────────────────────────
+#
+# J1-J3 have no hard stop, so what holds them inside their travel is a stack of
+# four guards rather than a piece of metal:
+#
+#   1. JointTravel.limits()  the measurement, less a margin      calibration.py
+#   2. position_range()      a survey overrides the declared placeholder
+#   3. the control loop      clamp() on every path a target can arrive by
+#   4. servopos, in RAM      the firmware's own guard, under the software one
+#
+# tests.py covers 1 and 2 as arithmetic, and 4 as the evidence that an axis was
+# zeroed on this power cycle.  What only exists while the loop is running is 3,
+# and 4 as an actual guard — which is what these three cover.
+#
+# Every survey here is a fixture.  Testing against whatever cal/joint-travel.json
+# this machine happens to carry would make the assertions move with the arm.
+
+_ZERO_MARK = "test fixture: scribed line on the housing, aligned with the seam"
+
+
+def _surveyed_travel(motor_id: int, measured_min: float, measured_max: float,
+                     margin: float = 0.005) -> JointTravel:
+    """The record `travel.py survey` would have written for this joint."""
+    jdef = joint_def(motor_id)
+    return JointTravel(
+        motor_id=motor_id, label=jdef["label"], zero_mark=_ZERO_MARK,
+        measured_min=measured_min, measured_max=measured_max, margin=margin,
+        gear_ratio=jdef["gear_ratio"], surveyed_at="2026-08-15")
+
+
+@contextlib.contextmanager
+def surveyed(*entries: JointTravel):
+    """Install surveys for the duration of the block, and take them out again.
+
+    Has to wrap the Rig rather than sit inside it: sim.py reads position_range()
+    when it builds a joint and answers `conf get servopos.*` out of the same
+    calibration, so a survey installed afterwards would describe a joint the
+    simulator was already constructed without.
+    """
+    calibration.use({entry.motor_id: entry for entry in entries})
+    try:
+        yield
+    finally:
+        calibration.reload()
+
+
+def test_surveyed_travel_binds_every_input_path():
+    """A survey is the boundary the control loop enforces, by every route a
+    target can reach it: playback, gamepad and the slider.
+
+    The fixture is 5.6x the placeholder config.py declares for J1, which is the
+    shape a real survey has — the declared ±4.5° is a conversion of a motor-rev
+    placeholder, not a measurement of the machine.  So this is also the check
+    that a survey is genuinely *in force* rather than merely returned by
+    position_range(): the joint has to be able to reach past the old declared
+    limit, and has to stop at the new one.
+    """
+    entry = _surveyed_travel(1, measured_min=-0.070, measured_max=0.080)
+    low, high = entry.limits()                      # -0.065 .. +0.075
+    declared_low, declared_high = config.declared_position_range(joint_def(1))
+    assert high > 3 * declared_high, (
+        f"fixture is not exercising the override: surveyed {high:+.5f} vs "
+        f"declared {declared_high:+.5f}")
+    # Inside the simulated machine, so what stops the joint is the limit under
+    # test and not sim.py's structural bound standing in for the real one.
+    assert high < sim.SIM_TRAVEL / joint_def(1)["gear_ratio"]
+
+    with surveyed(entry), Rig() as rig:
+        rig.bring_up()
+        assert position_range(joint_def(1)) == (low, high)
+
+        def watch(seconds: float, include_target: bool = True):
+            """Poll the joint, returning the extremes it reached.
+
+            include_target=False for the slider path, where the stored target
+            is deliberately left alone: the GUI's slider already spans
+            position_range(), so the loop clamps what it *commands* rather than
+            rewriting the operator's number underneath them. Playback and the
+            gamepad both compute the target themselves, so there the clamped
+            value is written back and has to be checked too.
+            """
+            lowest = highest = rig.joint(1).actual_rev
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                joint = rig.joint(1)
+                values = ((joint.actual_rev, joint.target_rev) if include_target
+                          else (joint.actual_rev,))
+                for value in values:
+                    lowest, highest = min(lowest, value), max(highest, value)
+                time.sleep(0.02)
+            return lowest, highest
+
+        # ── Slider: the target is not clamped, the command is ──
+        # The GUI's own slider spans position_range(), so out-of-range here
+        # stands in for what can still arrive — a stale timeline, a restored
+        # session, anything holding a number from before the survey.
+        rig.state.set_target(1, high * 10)
+        _, highest = watch(6.0, include_target=False)
+        assert highest <= high + 0.02 * span(1), (
+            f"J1 was driven to {highest:+.5f}, past its surveyed "
+            f"position_max {high:+.5f}")
+        assert abs(rig.joint(1).actual_rev - high) < 0.06 * span(1), (
+            f"J1 stopped at {rig.joint(1).actual_rev:+.5f} rather than on its "
+            f"limit {high:+.5f}")
+        # ...and the survey really did move the boundary: the joint is standing
+        # well past where config.py's placeholder would have stopped it.
+        assert rig.joint(1).actual_rev > declared_high * 2, (
+            f"J1 never left the declared range, so nothing here proves the "
+            f"survey is in force")
+
+        # ── Playback: a keyframe past the limit is clamped, not tracked ──
+        # Drop the slider's out-of-range number first, so what the next two
+        # paths are measured against is the joint rather than the leftover.
+        rig.state.set_target(1, rig.joint(1).actual_rev)
+        store = rig.state.keyframes
+        store.add(Keyframe(time=0.0, positions={1: rig.joint(1).actual_rev},
+                           ease_type=EaseType.LINEAR))
+        store.add(Keyframe(time=1.5, positions={1: high * 3},
+                           ease_type=EaseType.LINEAR))
+        store.start_playback(from_time=0.0)
+        _, highest = watch(3.0)
+        wait_until(lambda: not store.is_playing(), 4.0, "playback to end")
+        assert highest <= high + 0.02 * span(1), (
+            f"playback drove J1 to {highest:+.5f}, past {high:+.5f}")
+        # Playback clamps the stored target too, so the panel shows where the
+        # joint really is rather than the number the timeline asked for.
+        assert rig.joint(1).target_rev <= high + 1e-9, rig.joint(1).target_rev
+
+        # ── Gamepad: a held stick integrates velocity, and stops at the end ──
+        # JOINT_AXIS inverts left_x, so a stick held to +1.0 walks J1 negative,
+        # toward the far end of the survey from where playback left it.
+        rig.state.set_mode(InputMode.GAMEPAD)
+        rig.state.update_gamepad(connected=True, device_name="sim-pad",
+                                 left_x=1.0)
+        lowest, _ = watch(4.0)
+        assert lowest >= low - 0.02 * span(1), (
+            f"the stick walked J1 to {lowest:+.5f}, past its surveyed "
+            f"position_min {low:+.5f}")
+        assert abs(rig.joint(1).target_rev - low) < 1e-6, (
+            f"the stick stopped short at {rig.joint(1).target_rev:+.5f} "
+            f"instead of at {low:+.5f} — the clamp is not what held it")
+
+
+def test_one_way_travel_clamps_at_the_zero_mark():
+    """J3 travels one way from its mark, and the negative bound is the mark.
+
+    The case the margin arithmetic is built around: with zero at a measured
+    end, limits() reduces that end's margin rather than returning a range the
+    joint's own start pose falls outside of.  If it did not, the loop would
+    spend every cycle clamping the target away from where the arm is standing,
+    starting on the first one.
+    """
+    entry = _surveyed_travel(MANUAL_HOME_MOTOR_ID,
+                             measured_min=0.0, measured_max=0.060)
+    low, high = entry.limits()
+    assert low == 0.0 and abs(high - 0.055) < 1e-9, (low, high)
+    applied_low, applied_high = entry.margin_applied()
+    assert applied_low == 0.0 and abs(applied_high - 0.005) < 1e-9, (
+        entry.margin_applied())
+
+    with surveyed(entry), Rig() as rig:
+        rig.bring_up()
+        motor_id = MANUAL_HOME_MOTOR_ID
+        assert position_range(joint_def(motor_id)) == (low, high)
+
+        rig.settle(motor_id, high * 0.5)
+
+        # Drive hard negative. There is no structure to stop it and no hard
+        # stop to home into — the only thing between the elbow and the far side
+        # of its travel is this limit.
+        rig.state.set_target(motor_id, -1.0)
+        lowest = rig.joint(motor_id).actual_rev
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            lowest = min(lowest, rig.joint(motor_id).actual_rev)
+            time.sleep(0.02)
+
+        assert lowest >= low - 0.02 * span(motor_id), (
+            f"J{motor_id} went to {lowest:+.5f}, below the zero mark its whole "
+            f"travel is measured from")
+        assert abs(rig.joint(motor_id).actual_rev - low) < 0.08 * span(motor_id), (
+            f"J{motor_id} stopped at {rig.joint(motor_id).actual_rev:+.5f} "
+            f"rather than on its limit {low:+.5f}")
+
+
+def test_servopos_guards_under_the_software_clamp():
+    """The firmware limits are a second guard, not a restatement of the first.
+
+    `travel.py zero` stamps the surveyed travel into servopos for exactly the
+    case this commands: a position that never passed through position_range()
+    at all.  Nothing in the application sends one — which is the point, since
+    the guard is there for the paths nobody audited.  So this bypasses
+    control.py and talks to the controller the way tune.py or a stray script
+    would, and checks the joint still stops where the survey says.
+    """
+    entry = _surveyed_travel(1, measured_min=-0.070, measured_max=0.080)
+    low, high = entry.limits()
+    jdef = joint_def(1)
+
+    with surveyed(entry):
+        sim.reset()
+
+        async def drive_past(target: float) -> float:
+            controller = moteus.Controller(id=1)
+            await controller.set_stop()
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                await controller.set_position(
+                    position=target, velocity=0.0,
+                    velocity_limit=jdef["velocity_limit"],
+                    accel_limit=jdef["accel_limit"],
+                    maximum_torque=config.joint_torque_limit(jdef),
+                    query=True)
+                await asyncio.sleep(travel.LOOP_PERIOD)
+            await controller.set_stop()
+            return sim.joint(1).position
+
+        landed = asyncio.run(drive_past(high * 10))
+        assert landed <= high + 1e-6, (
+            f"a raw command past position_max put J1 at {landed:+.5f}; "
+            f"servopos should have held it at {high:+.5f}")
+        assert landed > config.declared_position_range(jdef)[1], (
+            "the joint never reached the surveyed limit, so what stopped it is "
+            "not established")
+
+        landed = asyncio.run(drive_past(low * 10))
+        assert landed >= low - 1e-6, (
+            f"a raw command past position_min put J1 at {landed:+.5f}; "
+            f"servopos should have held it at {low:+.5f}")
 
 
 if __name__ == "__main__":
