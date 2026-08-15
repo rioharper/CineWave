@@ -7,6 +7,18 @@ what the failure *looked* like, what it actually *was*, and the evidence.
 **Thesis so far:** every substantive failure in this bringup presented as something
 other than what it was.  Not one of them announced itself honestly.  That is the talk.
 
+Two later findings sharpen it rather than break it.  Finding 14 is a failure mode that
+*structurally cannot* announce itself — the instrument is physically incapable of
+observing it — which is the limiting case of the same idea.  And Finding 15 is the
+control: one joint commissioned with zero misdiagnoses, using an ordering derived
+entirely from the failures above.  The arc is **misread the machine → learn what the
+machine cannot tell you → build a sequence that does not need it to.**
+
+A caution for anyone reading this as a record: three conclusions in here were later
+withdrawn, and they are marked rather than deleted (Finding 6, and the two retractions
+noted in Finding 9).  A findings log that only contains things that stayed true is a
+findings log someone has been editing.
+
 ---
 
 ## Finding 1 — A correctness bug wearing a performance bug's clothes
@@ -109,6 +121,18 @@ it controls direction was never the problem. Hand-editing it would have failed.
 **Takeaway:** calibration is a measurement, and it inherits the conditions it was
 measured under. Calibrate bare, always.
 
+**Amended 2026-08-15 — the takeaway holds, the root cause does not.** The bare
+recalibration above genuinely produced a correct direction, and "calibrate bare" remains
+the right rule. But it was treating a symptom: the offset table was not corrupted by
+stiction during calibration, it was being *displaced* afterwards by an unbonded encoder
+magnet (Finding 9). Each recalibration was a snapshot that stayed valid only until the
+next slip, which is why the inversion kept returning.
+
+The useful refinement: **recalibration fixes an inversion only when a corrupt offset
+table is the cause.** If a bare calibration comes back inverted, and comes back inverted
+again on a re-run, the cause is upstream of calibration and no number of re-runs will
+reach it.
+
 ---
 
 ## Finding 4 — A unit change that silently destroys your tuning
@@ -210,6 +234,20 @@ confirming real rotation.
 **Takeaway:** hysteresis and recovery carry more diagnostic information than
 displacement.
 
+**Amended 2026-08-15 — the conclusion here was withdrawn.** "Against a hard block" was
+wrong; the HD-25 was never implicated in anything, and the identical behaviour later
+reproduced with the drive off the motor entirely (Finding 9).  Worse, the numbers above
+cannot be trusted at all: the position reference that produced them was subsequently
+proven not to track the rotor, registering **0.18° while the shaft was turned a full
+revolution by hand**.  Deflections of 0.0055° sit far beneath that noise floor, so the
+"perfect symmetry" and "100% recovery" describe the instrument sitting still, not the
+flexspline winding up.
+
+The *technique* survives — hysteresis and recovery really do separate blocked from free.
+What it needs is a position reference that has been verified first, which is why that is
+now step 2 of the commissioning sequence.  This entry stays in the log because being
+wrong in exactly the way the thesis predicts is the most on-thesis thing in it.
+
 ---
 
 ## Finding 7 — Why a gain sweep can lie to you
@@ -268,6 +306,274 @@ machine, was lying.
 
 ---
 
+## Finding 9 — The measurement reference was the fault, and it forged four alibis
+
+The centrepiece.  Every other diagnostic in this log reads position and believes it.
+
+**Looked like:** four separate mechanical faults, each individually credible.
+
+| symptom | the diagnosis it invited |
+|---|---|
+| breakaway 16 Nm at the output, then locked at 40 Nm | harmonic drive binding |
+| torque direction inverted, 8 consistent open-loop trials | commutation / wiring |
+| bare rotor needing 0.29 Nm and jumping *against* the command | seized bearing |
+| bare recalibration never fixing the inversion | corrupt calibration |
+
+**Actually was:** the diametric encoder magnet was not bonded to the rotor shaft.  The
+mj5208's axle is steel and protrudes past the stator, so the magnet **sticks to it on its
+own and feels secure** — and the attraction is rotationally symmetric about the axis, so
+it holds the magnet on axially while doing essentially nothing to hold its *angle*.  Only
+friction resisted rotation, and rotor acceleration beat it.
+
+mjbots is explicit that magnetic attraction alone *"will definitely not work"* and that
+*"no slipping is permitted whatsoever."*  The assembly step was simply missed.
+
+**The evidence, once anyone thought to look:**
+
+```
+motor de-energized, shaft turned a full revolution each way by hand
+6938 samples over 75 s  ->  encoder registered 0.18°,  largest step 0.0004 rev
+```
+
+The shaft turned freely and felt notchy at low speed — that notchiness is cogging, so the
+rotor was genuinely rotating.  The encoder simply was not going with it.
+
+**Why every automated check passed it.**  Two calibrations of the same bare motor:
+
+```
+per-index difference, wrapped:  mean -2.1514 rad,  sd 0.1473
+ripple about own mean:          0.445 rad  vs  0.317 rad   (same shape)
+```
+
+A near-constant difference with the ripple shape preserved means the table was not
+*corrupted*, it was **displaced** — the whole curve slid.  At 7 pole pairs, 2.15
+electrical radians is **17.6° of mechanical slip between two runs**.  Yet `fit_metric`
+came back 23.2 and 24.0, both under the 30 that triggers re-optimization, because each
+calibration is internally consistent.  Each one describes a real geometry.  Just not the
+same one twice.
+
+**The discriminator is the shift against the scatter**, not either alone:
+
+| | shift | sd | ratio | reading |
+|---|---|---|---|---|
+| J1 before bonding | −2.1514 rad | 0.147 | **15:1** | rigid-body displacement |
+| J1 after bonding | +0.0373 rad | 0.044 | 0.85 | run-to-run noise |
+| J2 (bonded before commissioning) | +0.0003 rad | 0.0115 | 0.026 | noise |
+
+When the shift dwarfs the per-index scatter, something moved.  When it is smaller than
+the scatter, nothing did.
+
+**Fix was a drop of cyanoacrylate gel.**  Afterwards: torque to turn the bare rotor fell
+from 0.29 Nm to 0.10 Nm, direction went from inverted 8/8 to correct, and `Kv` — which is
+derived from position against voltage and so was corrupted too — became repeatable.
+
+**Two diagnoses had to be withdrawn:** that the HD-25 was binding (Finding 6), and that
+the encoder read *backwards* and wanted `sources.0.sign = -1`.  It does not read
+backwards.  It barely reads at all, and that change would have buried the fault under a
+second wrong assumption.
+
+**Takeaway:** validate the instrument before the mechanism.  A sensor that reports
+plausible, self-consistent, wrong numbers will manufacture as many mechanical faults as
+you have patience to chase.
+
+---
+
+## Finding 10 — The test imitated the fault it exists to detect
+
+Directly downstream of Finding 9, and the most expensive near-miss of the J2 session.
+
+**Looked like:** J2's encoder failing the hand-turn test — the exact signature of an
+unbonded magnet, whose remedy is disassembling the motor, re-bonding, and waiting for a
+full cure.
+
+**Actually was:** J2's controller arrived with `rotor_to_output_ratio` already set to
+`0.0125`.  The test reads `Register.POSITION` and passes on 0.5 rev of span — but
+`POSITION` is reported in whatever frame the controller is currently using.  A full hand
+turn of the rotor therefore reports **0.0125 rev**, and the test throws:
+
+```
+ENCODER NOT TRACKING: 4.50° registered while the rotor was turned by hand
+```
+
+...on a motor whose magnet is perfectly bonded.  A factor of 80 pretending to be a
+mechanical fault.
+
+**Why it is nastier than an ordinary units bug:** the false reading is not merely wrong,
+it is *the specific fault the test was written to catch*, in a codebase that had just
+been burned by that exact fault and had every reason to believe it.  Confirmation bias
+was pre-loaded.
+
+**Takeaway:** a diagnostic inherits the frame of the thing it measures.  When a test can
+fail for a reason unrelated to what it tests, it needs a precondition check — here,
+asserting the ratio is 1.0, now step 0 of the sequence.
+
+---
+
+## Finding 11 — Two data points cannot tell noise from drift
+
+**Looked like:** a documented magnet-slip symptom.  J2's first two bare calibrations
+returned `Kv` 297.92 then 314.73 — a **5.6% spread**, against the 1.3% J1 managed once
+its magnet was bonded.  A `Kv` that will not reproduce is exactly what a slipping magnet
+produces, because `Kv` is derived from position against voltage.
+
+**Actually was:** thermal.  A third run settled it:
+
+| run | `fit_metric` | `Kv` | resistance | `current_quality_factor` |
+|---|---|---|---|---|
+| 1 | 17.54 | 297.92 | 0.0500 | 132.5 |
+| 2 | 14.96 | 314.73 | 0.0518 | 61.3 |
+| 3 | 15.81 | 317.56 | 0.0511 | 67.8 |
+
+Runs 2 and 3 agree to **0.9%**.  Run 1 is the outlier on *all four* metrics
+simultaneously, and each deviates in the direction a cold motor gives: winding resistance
+low (copper, +0.39%/°C) and `Kv` low (NdFeB loses flux as it warms, ≈ −0.12%/°C, so `Kv`
+rises).  Case temperature climbed 33 → 36 °C across the three runs.
+
+**What made it safe to conclude:** the offset tables had *already* excluded slip
+independently (Finding 9's shift-vs-scatter test, 0.026).  Thermal was what remained once
+the mechanical explanation was ruled out by a different measurement — not a guess that
+happened to sound plausible.
+
+**Takeaway:** with two samples, a 5.6% spread has no interpretation — you cannot tell
+which one to believe, or whether either is right.  Discard the first run after a cold
+start, and take the third before calling a measurement irreproducible.
+
+---
+
+## Finding 12 — Friction is not backlash, and it is bigger than the spec
+
+Easy to conflate, and the two have different cures.
+
+**Backlash** is lost motion from mechanical clearance.  Harmonic drives are essentially
+zero-backlash by construction — that is what you buy them for.  **What J2 has is a
+friction deadband**: the joint stops the instant `kp × error` falls below breakaway
+torque.  No clearance is involved, and nothing in the controller's proportional term can
+cross it.
+
+The deadband is `breakaway / kp`, and against J2's measured 20.8–25.6 Nm breakaway:
+
+| kp | deadband | vs a 0.002 rev (43.2′) commanded step |
+|---|---|---|
+| 6 400 | 70–86′ | **exceeds the entire step — zero motion** |
+| 12 800 | 35–43′ | ≈ the whole step, barely moves |
+| 25 600 | 17.6–21.6′ | ~40% of the step |
+
+The top row is measured, not projected: those sweep points returned a steady-state error
+equal to the full step.  The joint never moved, and every gain looked identical because
+none of them did anything.
+
+At the tuned `kp 25600`, the deadband is **3× the 6 arcmin accuracy budget**, and any
+commanded move smaller than roughly **0.3° produces no motion at all**.
+
+**Integral action erases it** — the integrator ramps torque until stiction breaks no
+matter how small the error:
+
+| `ki` | resting error |
+|---|---|
+| 0 | 14.20′ |
+| 10 000 | 5.30′ |
+| 30 000 | **0.68′** |
+
+**And `ilimit` is a threshold, not a gradient** — a rule previously asserted, now
+measured.  The integrator clamps at `ilimit`, so if that clamp sits below breakaway it
+can never reach far enough to break stiction:
+
+| `ilimit` | resting error | note |
+|---|---|---|
+| 20 Nm | 2.66′ | below the 21.6 Nm breakaway — **3.9× worse** |
+| 35 Nm | 0.68′ | clears it |
+| 50 Nm | 1.94′ (mean, larger steps) | no better than 35 |
+| 70 Nm | 1.94′ | no better than 35 |
+
+Clear breakaway and stop.  Headroom past that buys nothing.
+
+**Takeaway:** name the mechanism before choosing the cure.  "Backlash" would have sent us
+looking at the drive; "deadband" points at the integrator, which fixed it in one
+parameter.
+
+---
+
+## Finding 13 — Friction narrows the usable gain band to almost nothing
+
+An extension of Finding 7, and the reason J2's 15-point sweep returned **no usable point
+at all** — 6 never settled, 9 torque-saturated.
+
+For a fixed step size `A`, a gain is simultaneously above breakaway and below saturation
+only while:
+
+```
+breakaway / A  <  kp  <  max_torque / A
+```
+
+That window is `max_torque / breakaway` wide regardless of step size.  On J2 that is
+**50 / 23 ≈ 2.2×** — so a sweep spanning 16× of `kp` cannot possibly stay inside it, and
+falls out of both ends.
+
+Friction here is ~46% of the torque ceiling.  The consequence is structural: **on a joint
+like this you cannot search for a gain, you can only verify one.**  Pick `kp` from the
+accuracy requirement, then use the sweep to confirm stability.
+
+The one number a rejected sweep still yields is friction itself.  Because residual error
+is `friction / kp`, the product `sse × kp` is constant across the sweep and estimates
+breakaway independently — it gave 20–21 Nm against 20.8–25.6 Nm measured directly by
+probe.  Two unrelated methods agreeing is what certifies the position reference.
+
+**Takeaway:** when a sweep rejects everything, read what it measured instead of what it
+was asked.
+
+---
+
+## Finding 14 — The failure that structurally cannot announce itself
+
+Every other entry here is a fault that disguised itself.  This one is a fault that has no
+way to appear at all, which is worse.
+
+**The encoder is on the rotor.**  The control loop therefore cannot observe anything
+downstream of it.  Lost motion between rotor and output flange — the drive's hysteresis,
+torsional windup under load, compliance in the mounting — is invisible in principle, not
+merely unmeasured.
+
+Every accuracy figure in this log is **rotor-referenced and divided by 80**.  "0.68
+arcmin" states that the *rotor* is within 54.4 arcmin of target.  Whether the flange
+agrees is untested, and no amount of tuning can test it.
+
+HD-25-class drives typically specify on the order of 1 arcmin of hysteresis loss —
+comparable to the entire residual error we measured.  So true output accuracy is
+plausibly worse than the number this joint reports about itself, and the loop would look
+identical either way.
+
+Settling it requires an output-side reference — a dial indicator or external encoder on
+the flange, approaching the same target from both directions under load.  That is a
+physical measurement; it cannot be taken from the bus.
+
+**Takeaway:** ask what your instrumentation is structurally incapable of seeing.  A
+number that cannot be wrong in a way you can detect is not yet a measurement.
+
+---
+
+## Finding 15 — The procedure worked, which is the actual result
+
+Worth recording because it is the only entry with no failure in it.
+
+J2 went from bare motor to tuned joint with **zero misdiagnoses and nothing unexplained
+except one unreproduced outlier**.  Same hardware, same drive, same 24 V bus, same
+software as J1 — which consumed most of a session on faults that turned out to be one
+sensor.
+
+The difference was ordering.  Verify the instrument, then calibrate, then prove direction
+in open loop, then attach the transmission, then measure friction, then tune.  Every J1
+failure in this log traces to a step performed before the step that validates it.
+
+The sequence also caught two problems *before* they became symptoms: J2's pre-set gear
+ratio (Finding 10), and `config.py`'s position limits, which would have parked the joint
+outside its own soft limits and faulted every subsequent command (see Running log).
+Neither ever presented as a fault, because neither was allowed to.
+
+**Takeaway:** the deliverable from a painful bringup is not the fixed machine, it is the
+ordering that makes the next one boring.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -285,19 +591,67 @@ machine, was lying.
 | 2026-08-14 | Regenerative overvoltage identified as cause of full-supply shutdown |
 | 2026-08-14 | `max_voltage` 46 → 30; previously-tripping sweep now clean at 24.08–24.41 V |
 | 2026-08-14 | J1 config written to flash |
+| 2026-08-14 | **Encoder magnet found uncoupled on J1** — 0.18° registered over a full hand turn |
+| 2026-08-14 | HD-25 cleared: identical symptoms reproduced with the drive off the motor |
+| 2026-08-14 | Two J1 calibrations found to differ by a constant −2.1514 rad — displaced, not corrupt |
+| 2026-08-14 | Magnet bonded with CA gel; shift → +0.0373 rad (under its own 0.044 scatter) |
+| 2026-08-14 | J1 direction correct, 0.10 Nm → 5.1 rev/s both ways; bare stage complete |
+| 2026-08-15 | J2 found on bus with `rotor_to_output_ratio` pre-set to 0.0125 — would have faked an encoder failure |
+| 2026-08-15 | J2 encoder verified: 1.866 rev span (671.8°), largest step 0.0071 rev |
+| 2026-08-15 | J2 pre-existing offset table saved; k=1 eccentricity 0.285 rad vs 0.116 on fresh runs |
+| 2026-08-15 | Three J2 bare calibrations: shifts +0.0003 / −0.0014 rad against sd ≈ 0.011 — magnet bonded |
+| 2026-08-15 | `Kv` spread 5.6% resolved as cold-start thermal, not slip; runs 2–3 agree to 0.9% |
+| 2026-08-15 | J2 direction correct geared and bare; 2.93 A symmetric both directions |
+| 2026-08-15 | **First valid breakaway on this machine** — J2 0.260–0.320 Nm rotor / 20.8–25.6 Nm output, uniform 1.19× |
+| 2026-08-15 | Breakaway corroborated independently by `sse × kp` at 20–21 Nm |
+| 2026-08-15 | Default 15-point sweep rejected every point; usable gain band is only 2.2× wide |
+| 2026-08-15 | `ilimit` below breakaway measured at 3.9× worse resting error; 35/50/70 Nm indistinguishable |
+| 2026-08-15 | J2 tuned to 0.68′ resting error, zero overshoot; `kp 25600 / kd 320 / ki 30000 / ilimit 35` |
+| 2026-08-15 | J2 rested at +0.0448 output rev — outside `config.py`'s ±0.01875, which would have faulted 39 |
+| 2026-08-15 | J2 written to flash; **first joint through the complete §4 sequence** |
 
 ---
 
 ## Open questions
 
-- **Breakaway torque on the HD-25.** J1 measured 0.2–0.5 Nm at the rotor = **16–40 Nm at
-  the output**, unloaded. A healthy unit should break away at a couple of Nm. The drive
-  was subsequently freed by hand; this needs re-measuring on reattachment to confirm the
-  binding is genuinely resolved rather than temporarily dislodged.
+### Resolved
+
+- ~~**Breakaway torque on the HD-25.**~~ **Closed 2026-08-15, and the question itself was
+  malformed.** Every J1 breakaway figure was taken through the uncoupled encoder of
+  Finding 9 and is void — the drive was never binding. J2's HD-25 II, measured through a
+  verified reference, breaks away at **0.260–0.320 Nm at the rotor, uniform to 1.19×
+  across three sites**, which is healthy preload.
+  The premise "a healthy unit should break away at a couple of Nm **at the output**" was
+  also wrong, and it is what made a healthy drive look broken. Harmonic-drive no-load
+  starting torque is specified at the **input**, and 0.03 Nm at the rotor is a figure no
+  size-25 drive will meet. State the frame or the number means nothing:
+  0.22 Nm at the rotor is unremarkable; the same friction called "18 Nm at the output"
+  sounds alarming. The rotor frame is the honest one — the friction is internal to the
+  drive and is paid in input torque.
+
+### Open
+
+- **Output-side lost motion has never been measured** (Finding 14) and cannot be, from
+  the bus. Needs a dial indicator or external encoder on the flange, bidirectional under
+  load. Until then every arcmin figure in this log is a claim about the *rotor*.
+- **J1 still has no valid breakaway number.** Its drive is off the motor; steps 7–12 of
+  the sequence have never been run through a verified position reference.
+- **`config.py`'s J2 limits look wrong.** `position_min/max = ±1.5` *motor* rev is
+  **±6.75° of shoulder travel**, which is not a plausible mechanical limit. Either they
+  are placeholders or they are already joint units and the comment saying "motor
+  revolutions" is wrong.
+- **`config.py` unit conflict** (Finding 4) is **no longer hypothetical** — J2 now has the
+  controller-side ratio enabled while `config.py` still does the reduction in Python. The
+  two stack today. Resolve before J2 is driven from `control.py`.
+- **J2's `servopos` is a bench window** (±0.25 output rev) chosen for a bare flange with
+  unrestricted travel. Must be narrowed before the arm goes on.
+- **One unexplained outlier.** A single −0.010 rev step on J2 returned 11.42′ against a
+  1.20–2.52′ population, and did not reproduce across three retries or the settling test.
 - **J3 gear ratio unverified.** `src/config.py` carries a standing
   "VERIFY against the drive's label" comment.
-- **`config.py` unit conflict** (Finding 4) is still live and must be resolved before the
-  controller-side ratio is re-enabled.
+- **Are J3–J6's magnets bonded?** J1's was not and J2's was. Two motors, two different
+  assembly outcomes, so the remaining four are genuinely unknown. Check before each goes
+  into a housing, not after.
 - **Did the joint physically rotate during the -157 rev event?** The number is
   fictional, but visual confirmation was never obtained.
 - **Why the supply tripped the first time.** Attributed at the time to an unrelated
