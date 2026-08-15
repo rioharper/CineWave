@@ -162,7 +162,8 @@ fail.
 
 | Stage | Capability |
 |---|---|
-| **Home** | Hard-stop seek under a torque limit, then an offset move to establish output zero. J3 has no hard stop, so it asks you to place it by hand and confirm. |
+| **Home** | Hard-stop seek under a torque limit, then an offset move to establish output zero. |
+| **Zero the joints that can't home** | J1–J3 are harmonic drives with no hard stop, so their travel is measured once by jogging the joint to each end (`travel.py survey`), and their zero is re-established each power cycle by parking on a physical witness mark (`travel.py zero`). Startup refuses to command a surveyed joint that has not been zeroed since power-up, because its limits would be correct numbers measured from a pose the arm is no longer in. |
 | **Drive** | Sliders for absolute position, or an Xbox Elite controller where stick deflection is velocity and position integrates over time. Switch modes mid-move; both displays stay live. Each slider marks the measured position alongside the commanded one, so slew limiting and stalls are visible as a gap. |
 | **Record** | Capture the current pose as a keyframe, from the GUI or the pad's Y button. |
 | **Edit** | Drag keyframes along a timeline that plots each joint's interpolated path, so easing is read off the curve shape. Retime numerically, set per-keyframe easing from seven curves, nudge individual joint positions. Scroll to pan, ctrl-scroll to zoom. |
@@ -205,7 +206,10 @@ IK is the next real piece of work in a CineWave v2.
 | `gui.py` | Tkinter panel: sliders, live telemetry at 25 Hz, keyframe timeline. |
 | `theme.py` | Design tokens for the panel — palette, type scale, spacing. No widgets. |
 | `widgets.py` | Canvas-drawn button, slider, meter and axis bar the panel is built from. |
-| `homing.py` | Hard-stop homing state machine. Also a standalone CLI. |
+| `homing.py` | Hard-stop homing state machine, for the joints that have a stop. Also a standalone CLI. |
+| `travel.py` | The other half: measures travel and places zero by hand, for J1–J3, which have no stop. Standalone CLI. |
+| `calibration.py` | What `travel.py` writes and everything else reads — a joint's measured travel and the mark its zero is taken from. |
+| `tune.py` | Per-joint commissioning: encoder, calibration table, direction and breakaway gates, gear ratio, PID sweep. Standalone CLI. |
 | `stream.py` | Standalone camera pipeline. Not part of the arm control stack. |
 | `sim.py` | Fake `moteus` module — simulated joints, so the whole stack runs with no CAN bus. |
 | `demo.py` | The ten-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. |
@@ -228,11 +232,19 @@ python3 tests.py          # the hardware-free unit checks (instant)
 so not a line of the control stack knows the difference. It integrates position
 and velocity under the commanded torque, velocity and accel limits, puts a
 virtual hard stop where `hard_stop_to_center` says one is (so homing genuinely
-seeks, stalls, confirms and centers), honours `d rezero`, and lets the loaded
-joints sag when the motor stops — which is what gives the E-Stop and fault
-re-sync something real to re-sync against. The GUI wears a **SIMULATION** badge
-in sim mode, because a fabricated telemetry readout that looks live is the one
-mistake worth engineering against.
+seeks, stalls, confirms and centers), gives every joint an end of travel whether
+it homes or not (so `travel.py`'s survey has something to walk up to), honours
+`d rezero`, and lets the loaded joints sag when the motor stops — which is what
+gives the E-Stop and fault re-sync something real to re-sync against. The GUI
+wears a **SIMULATION** badge in sim mode, because a fabricated telemetry readout
+that looks live is the one mistake worth engineering against.
+
+The commissioning tools dry-run against it too, which is the cheap way to learn
+the keys before standing next to a live arm:
+
+```bash
+python3 src/travel.py --sim --id 1 survey   # jog, mark the ends, place zero
+```
 
 `--sim` brings up the whole six-axis arm, not just the four joints `JOINT_DEFS`
 currently commands: the wrist joints live in `STAGED_JOINT_DEFS`, and

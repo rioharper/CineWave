@@ -2,10 +2,15 @@
 
 Derived from bringing up **J1 · Base** (motor id 1, mj5208 + moteus r4.11 + HD-25 II
 80:1) on 2026-08-14.  Everything here was measured on real hardware unless marked
-*inferred*.  **J2 is the first joint taken all the way through §4** — bare-motor stage,
-HD-25 II attached, breakaway measured and PID tuned to 0.68 arcmin.  J1 is complete
-through the bare-motor stage only and still needs its drive refitted and validated.
-J3–J6 should follow the same sequence.
+*inferred*.  **J2 and J3 are complete through §4** — bare-motor stage, drive attached,
+breakaway measured and PID tuned.  J1 is complete through the bare-motor stage only and
+still needs its drive refitted and validated.  J4–J6 should follow the same sequence.
+
+The two tuned joints landed in different regimes, and the contrast is the most useful
+thing in this document: J2's HD-25 II breaks away at 0.26-0.32 Nm at the rotor, J3's
+HD-17 at 0.02-0.07 Nm.  Rules calibrated on J2 — the breakaway uniformity gate (§5), "integral action is not optional" (§4b), a portable `ki` (J3 below) — each failed on J3
+in the direction low friction predicts.  **Check which regime a joint is in before
+carrying a number across.**
 
 ---
 
@@ -149,7 +154,7 @@ conf set motor_position.rotor_to_output_ratio <1/N>
 |---|---|---|---|
 | J1 · Base | 1 | 80 (HD-25 II) | 0.0125 |
 | J2 · Shoulder | 2 | 80 (HD-25 II) | 0.0125 |
-| J3 · Elbow | 3 | 80 (HD-17 — *verify against the drive's label*) | 0.0125 |
+| J3 · Elbow | 3 | 80 (HD-17 — verified off the label 2026-08-14) | 0.0125 |
 | J4 · Yaw | 4 | 5 (capstan) | 0.2 |
 | J5 · Pitch | 5 | 5 (capstan) | 0.2 |
 | J6 · Roll | 6 | 1 (direct) | 1.0 |
@@ -214,7 +219,11 @@ inherits one.
 0. **Confirm `rotor_to_output_ratio` is 1.0 before anything else.**  A controller
    that arrives with the ratio already set makes every bare-motor reading come
    back in output units, and the failures are silent rather than loud — see the
-   note below.  J2 shipped with `0.0125` already on it.
+   note below.  J2 shipped with `0.0125` already on it; J3 shipped with `0.02`.
+   **Two of the three controllers opened so far arrived with a non-unity ratio,
+   so treat this as the expected case, not the exception.**  Read `servopos` and
+   `servo.max_voltage` at the same time — J3 also arrived with a stale
+   `[-0.1, 1.5]` window and the stock 46 V ceiling (§2, §7).
 1. Motor **bare** — nothing attached to the shaft
 2. Verify the encoder tracks the rotor: `python3 src/tune.py --id N encoder` (§8).
    Before calibration — calibration cannot detect a reference that moves, and
@@ -232,6 +241,10 @@ inherits one.
 10. Re-run `tune.py --id N check` — breakaway must be under ~4 Nm at the output
 11. Rescale PID by N², tune from there — `tune.py --id N sweep`
 12. `conf write`
+13. On the arm, with the links attached: measure the joint's real travel and place
+    its zero mark — `travel.py --id N survey` (§9).  Steps 9 and 12 leave `servopos`
+    at a bench window for a bare output flange, which is not the joint's travel; this
+    is what replaces it.  On J4/J5 homing does the same job from the hard stop instead.
 
 ### A leftover gear ratio makes the encoder test lie
 
@@ -323,6 +336,55 @@ each geared axis as an acceptance check.
 stiction varies strongly with position, so one probe is not a measurement.  On J1 the
 same drive read 16 Nm at one position and would not move at all under 28 Nm at another,
 about 40° away.  A single site can be off by 2x in either direction.
+
+### Below ~0.10 Nm at the rotor, breakaway measures the motor, not the drive
+
+The uniformity criterion above assumes the drive's stiction is the thing being measured.
+On a sufficiently free drive it is not, and the criterion inverts: it fails a healthy
+joint.
+
+`BARE_PROBE_TORQUE` is 0.10 Nm because **mj5208 cogging is not reliably escaped below
+it** — measured on J1, a probe from inside a detent moved 0.016 rev and proved nothing.
+A drive whose breakaway is *under* that figure is therefore reporting its own rotor
+detents rather than its preload, and two effects re-randomise the rotor's electrical
+angle between probes so that consecutive probes sample different points of the cogging
+cycle:
+
+| effect | rotor travel | at 7 pole pairs |
+|---|---|---|
+| `PROBE_MOVE`, the motion that counts as breakaway | 0.05 rev | 126° elec |
+| residual on returning to an output position, `breakaway/kp` | 0.038 rev (J3) | ~94° elec |
+
+So "probe the same position twice" is not achievable at this scale — the output position
+repeats and the electrical angle does not.
+
+Measured on J3 (HD-17 80:1, output flange bare and smooth by hand):
+
+| | probes | range, rotor Nm | sd | max/min |
+|---|---|---|---|---|
+| one position, repeated | 8 | 0.026–0.052 | 0.0083 | **2.00x** |
+| six distinct positions | 6 | 0.022–0.056 | 0.0118 | **2.55x** |
+
+**A single position spreads 2.00x against a 2.5x limit.**  That scatter cannot be a local
+obstruction, and six real positions add only 1.42x more sd on top of it.  `check` had
+failed the joint `BINDING: breakaway varies 3.5x` on exactly this noise.
+
+The absolute numbers say the same thing more simply: J3's *worst* site, 0.070 Nm, is
+3.7x freer than J2's *best*, and J2 passed the gate and tuned to 0.68′.
+
+**Absolute spread stays diagnostic where the ratio does not.**  It is scale-free-ness
+that breaks the ratio — as friction falls toward cogging, max/min grows without the joint
+changing — and max/min also grows with the number of probes, so it is not even comparable
+between runs of different length.
+
+| | absolute spread, rotor Nm | verdict |
+|---|---|---|
+| J2, healthy | 0.060 | fine |
+| J3, healthy | 0.050 | fine |
+| J1, genuine binding | >0.15 (0.20 → immovable past 0.35) | caught |
+
+`tune.py` now gates on the ratio only above `COGGING_FLOOR_NM_ROTOR`, and on absolute
+spread below it.  **Expect this path on J4/J5** — 5:1 capstans will read freer still.
 
 **Check the fault register before believing any open-loop reading.**  See §7 — a
 faulted controller reads as infinite stiction.
@@ -508,6 +570,115 @@ Sources: [debugging moteus calibration failures](https://blog.mjbots.com/2024/05
 Re-seat and re-bond the magnet, let it cure fully, then recalibrate and re-run `encoder`
 before going on.  **Check all six motors** — if J1 was assembled this way, the others
 likely were too, and finding it now beats finding it after J2 is inside the shoulder.
+
+---
+
+## 9. Travel and zero on the joints that have no hard stop
+
+§4 ends with a joint that is calibrated, geared, limited and tuned — and that still does
+not know **where it is** or **how far it may go**.  On J4-J6 the machine answers both:
+drive gently into the stop, watch the stall, and homing.py has a reference.  On J1-J3
+there is no stop to drive into, so nothing on the arm answers either question and an
+operator has to.
+
+`src/travel.py` is that procedure.
+
+```
+python3 src/travel.py --id 1 survey     ONCE per joint — measure the travel
+python3 src/travel.py --id 1 zero       EVERY power cycle — re-find the zero
+python3 src/travel.py show              what is on file, vs config.py
+python3 src/travel.py --sim --id 1 survey    rehearse it; nothing moves
+```
+
+It refuses to touch a joint with `needs_homing: True`.  Two zeroing mechanisms on one
+axis means whichever ran last wins, silently, and where a hard stop exists it is the
+better reference.
+
+### The two questions are one question
+
+A travel limit is measured **from** a pose.  If that pose cannot be found again, the
+numbers describe nothing — so the survey records the travel and the description of the
+physical mark zero was taken from in the same record, and refuses to write one without
+the other.  The mark is a real feature on the machine: a scribed line, a face that goes
+flush, a bolt head that lines up.
+
+**Zero is only as repeatable as the mark.**  A line you can straddle to 0.1 mm on a 1 m
+arm is about 0.006° at the joint, comfortably inside the 6 arcmin budget.  "Roughly where
+it was last time" is worth nothing, and nothing downstream can recover it.
+
+### What the survey does
+
+The joint moves one step per keypress — no seek, no probe, no automatic anything, because
+on a joint with no hard stop the thing a seek finds is the arm's own structure.  Bounds
+while jogging:
+
+| bound | why |
+|---|---|
+| the joint's own `velocity_limit` / `accel_limit` | it is the same joint the control loop drives |
+| `maximum_torque` = the joint's `design_torque` | must clear the drive's breakaway or nothing moves at all (§4b) |
+| excursion cap, ±90° from the pose it started in | backstop against a stuck key |
+| lead clamp, 0.4 s of travel | key auto-repeat outruns a 0.025 rev/s shoulder; a mark taken with the target sprinting ahead records a pose the joint never reached |
+
+Marks record where the joint **is**, not where it was told to go — at an end of travel
+those differ by the whole following error — and marking also drops the target onto the
+joint, so recording a limit stops the servo leaning on it.
+
+The tool watches for the joint falling behind a target that is still advancing, with the
+torque up, and says `STALLED — end of travel?`.  It is advisory.  The thing being hit
+might equally be the camera on a light stand, which is why a human presses the key.
+
+A margin (default 1.8°) comes off each measured end afterwards.  What it buys is the
+difference between "the joint stopped here" and "it is safe to park here indefinitely" —
+a servo commanded into an interference holds torque against it forever.  The margin never
+eats the zero mark: if zero sits at a measured end, that end's margin is reduced and the
+tool says so.
+
+### J1-J3's declared limits were placeholders, and this is how they stop being
+
+`config.py` gave these three ±4.5°, ±6.75° and 9° one-way — the faithful joint-unit
+conversion of numbers that were placeholders in motor rev, flagged in that file and in
+this document as never having been checked against the machine.  `config.position_range()`
+now prefers a survey where one exists, so the whole stack — control loop, GUI sliders,
+keyframe clamping, the simulator — picks the measured travel up at once.
+
+The declared numbers stay as the reviewable record.  `cal/` is gitignored, so a survey
+lives only on the machine; the survey therefore prints a `JOINT_DEFS` block to paste back
+into `config.py`, and startup prints a line whenever the two have drifted apart.  That
+drift is not a fault — the measurement is in force either way — but it must be audible.
+
+### Zero on every start, and how startup knows
+
+`zero` shows you the mark's description, lets you jog onto it, then rezeros there and
+stamps the surveyed travel into `servopos.position_min/max`.  **In RAM.**
+
+That is what makes it evidence.  RAM config does not survive a power cycle, so finding
+the calibrated limits in `servopos` means somebody established a zero on *this* power
+cycle, against the mark the survey was measured from.  `control.py` reads them back in a
+preflight beside the gear-ratio one and refuses to command any joint if they disagree:
+
+```
+J1 · Base: surveyed 2026-08-15 with travel [-0.07235, +0.21765] joint rev, but
+the controller is carrying servopos [NaN, NaN] — so this axis has not been
+zeroed since it was last powered up, and its limits point at a pose the arm is
+no longer in.
+```
+
+It is an inference, not a proof, and it has exactly one way to break: **never
+`conf write` these limits.**  Flashing them makes the evidence permanent and therefore
+worthless.  Flash keeps the bench window or NaN.
+
+Startup also stops rezeroing a surveyed joint.  Phase 0 and phase 2 used to take the
+power-on pose as zero — correct when that is all a joint has, and destructive once zero
+means something.  A surveyed joint keeps both its zero and its firmware limits, and the
+`Confirm J3` handshake changes from "place it by hand" to "confirm it", still gating the
+wrist joints behind a known elbow pose.
+
+### The failure this catches
+
+A joint that is surveyed but not zeroed has *perfectly correct numbers measured from a
+pose the arm is no longer in*.  Every limit is a real limit, on the wrong part of the
+machine, and nothing about the readouts looks wrong — the same shape of failure as the
+gear-ratio trap in §3, and the reason both are preflights rather than warnings.
 
 ---
 
@@ -770,3 +941,229 @@ Separately: ±1.5 motor rev is **±6.75° of shoulder travel**, which does not l
 real mechanical limit for this joint.  Either `config.py`'s limits are placeholders, or
 they are already meant as joint units and the comment is wrong.  Resolve this when
 converting that file to joint units per §3 — until then the two reductions stack.
+
+**Both resolved.**  §3 records the units conversion: they were placeholders, and are now
+±0.01875 joint rev, the same ±6.75°.  §9 records what replaces them — `travel.py --id 2
+survey`, once the shoulder is on the arm and there is a real travel to measure.  Until
+that survey exists the bench window above stands, and the paragraph's advice stands with
+it: **after any open-loop probing, check where the rotor actually parked before writing
+position limits.**  The survey does exactly that itself, by starting its frame at the
+pose the joint is standing in.
+
+---
+
+## J3 state as of writing
+
+### 2026-08-14, bare-motor stage complete — clean, magnet bonded
+
+**J3 · Elbow** (motor id 3, controller serial `AB8ATFQwUBEgOTNO`, uuid
+`cd3f6300-1023-448d-8328-04bde21690f0`, mj5208 + moteus r4.11, same firmware as J2.
+HD-17 **not yet attached**).  §4 steps 0-6 done and written to flash.  No fault was
+found at any stage.
+
+#### Step 0 caught three stale settings
+
+The controller arrived with none of the bare-motor preconditions met:
+
+| key | arrived as | set to | why it matters |
+|---|---|---|---|
+| `rotor_to_output_ratio` | **0.02** | 1.0 | §4 step 0 — bare readings must be rotor rev |
+| `servopos.position_min/max` | −0.1 / +1.5 | nan | §7 — stale window faults 39 |
+| `servo.max_voltage` | 46 | 30 | §2 — flux brake below the supply's OVP |
+| `servo.max_velocity` | 20 | 50 | §2 bench value |
+
+Left at `0.02`, the step 2 hand-turn test would have reported a full rotor revolution
+as 0.02 rev and thrown `ENCODER NOT TRACKING` — §8's magnet-slip verdict, whose repair
+is to disassemble the motor and re-bond the magnet.  This is the second controller in a
+row to carry the trap J2 documented, which is why §4 step 0 now calls it the expected
+case.
+
+#### The 0.02 looked like evidence about the HD-17, and was not
+
+`0.02` is **1/50**, not 1/80, and `config.py` had 80:1 down as an assumption needing
+verification — so a controller carrying 1/50 read as the first independent hint that the
+elbow drive might be 50:1.
+
+**It was not.  The drive's label says 80:1** (checked 2026-08-14); the `0.02` was simply
+a stale wrong number, like the `servopos` and `max_voltage` beside it.  Recorded because
+the inference was reasonable and still wrong: **a value found on a controller is not
+evidence about the hardware attached to it.**  Both controllers that arrived with a
+non-unity ratio arrived with a wrong one, and neither matched its joint.  Read the label.
+
+#### §8 — the magnet is bonded
+
+| | J3 | J2 | J1 pre-bond |
+|---|---|---|---|
+| encoder hand-turn span | **3.689 rev (1328°)**, largest step 0.0157 rev | 1.866 rev | 0.18° |
+| shift, run 2 vs run 1 | −0.0012 rad | +0.0003 | −2.1514 |
+| scatter (sd) about it | 0.0657 | 0.0115 | 0.147 |
+| shift, run 3 vs run 2 | **−0.0033 rad** | −0.0014 | — |
+| scatter (sd) about it | **0.0037** | 0.0115 | — |
+| shift ÷ scatter | **0.018 and 0.89** | 0.03 | **15** |
+
+§8's discriminator is the ratio of shift to scatter, and both diffs sit far below the
+rigid-body-displacement signature.  Direction, open loop, bare:
+
+```
++0.100 Nm -> +0.637 rev, +6.536 rev/s, |q| 2.68 A
+-0.100 Nm -> -0.647 rev, -6.688 rev/s, |q| 2.57 A
+```
+
+Symmetric, and faster than J2's 5.07/5.28 rev/s at identical torque for slightly less
+current — a freer rotor, as expected with nothing on the shaft.
+
+#### Three calibrations, and a Kv trend that does not match J2's explanation
+
+| run | `fit_metric` | `Kv` | resistance | `current_quality_factor` |
+|---|---|---|---|---|
+| 1 | 12.04 | 314.94 | 0.0488 | 118.6 |
+| 2 | 26.07 | 301.80 | 0.0483 | 125.0 |
+| 3 | **17.47** | **299.91** | **0.0506** | 140.7 |
+
+J2's rule — **discard the first run after a cold start** — reproduced, and on the
+strongest available evidence: run 1's offset table scatters against run 2 at sd 0.0657,
+while runs 2 and 3 agree at **0.0037**, an 18x tightening.  `Kv` across runs 2-3 agrees
+to 0.63%, against J2's 0.9%.  Case temperature went 26 → 37 °C.
+
+**But J2's thermal *mechanism* does not explain J3.**  J2 argued a cold motor reads
+`Kv` low and rising as NdFeB loses flux with warmth.  J3's `Kv` went the other way,
+314.94 → 299.91, *falling* as it warmed, while resistance rose 0.0488 → 0.0506 as
+copper should.  So resistance follows the thermal story and `Kv` contradicts it.  The
+rule survives because it rests on the table diff rather than on `Kv`; the mechanism is
+now an open question rather than a settled one.  **Do not use the direction of a `Kv`
+drift to infer motor temperature** on the strength of one joint.
+
+#### The pre-existing table was worse, again
+
+J3 arrived with an offset table of unknown provenance and no `moteus-cal-*.log` for its
+serial, so step 4 used the two-run diff rather than history.  Its k=1 eccentricity was
+**0.1619 rad elec (1.325° mech)**; the three fresh runs returned 0.0386 / 0.0414 /
+0.0396 rad — a **4x improvement**, matching J2's 0.285 → 0.116 rad.  Saved as
+`cal/j3-caltable-preexisting.json` before it was overwritten; the three runs are in
+`cal/j3-caltable-run{1,2,3}.json`.
+
+Two joints in a row have arrived with a materially worse table than a bare
+recalibration produces.  At 80:1 the difference is 0.99′ → 0.24′ and both fit a 6′
+budget, so nothing would have flagged either — but **the shipped table is not evidence
+about the motor as it is now mounted**, and replacing it costs one bench session.
+
+#### Final state, written to flash
+
+```
+rotor_to_output_ratio 1.0       servopos [nan, nan]
+Kv 299.91    resistance_ohm 0.0506    fit_metric 17.47
+poles 14     phase_invert 0
+max_voltage 30    max_velocity 50
+```
+
+Bus held 24.00 V throughout; §2's protection was configured before the first spin and
+never tested in anger.
+
+### 2026-08-14, HD-17 attached — §4 steps 7-12 complete, joint tuned
+
+80:1 confirmed off the drive's label.  Output flange **bare, unloaded, free to rotate
+without limit** — the same conditions J1's §4b and J2's numbers were taken under, so all
+three are comparable.  `rotor_to_output_ratio 0.0125` verified by readback per §3:
+−0.337997 rotor rev read back as **−0.0042267** output against −0.0042250 expected.
+
+#### Breakaway — 8x freer than J2, and that changes everything downstream
+
+| | J3 (HD-17) | J2 (HD-25 II) |
+|---|---|---|
+| at the rotor | **0.020-0.070 Nm** | 0.260-0.320 Nm |
+| at the output x80 | **1.6-5.6 Nm** | 20.8-25.6 Nm |
+| as a fraction of design torque | 6-22% of 25 Nm | 35-43% of 60 Nm |
+
+J3's *worst* site is 3.7x freer than J2's *best*.  This is what tripped `check`'s
+uniformity gate and what §5's new subsection is about — at this magnitude the probe is
+measuring rotor cogging, not drive preload, and `max/min` stops being diagnostic.  The
+joint is not binding: the flange is smooth by hand, and one position probed eight times
+spreads 2.00x on its own.
+
+The `sse x kp` identity gives an independent **2.3 Nm at the output**, inside the direct
+probe's 1.6-5.6 Nm.  Direct and inferred agreeing is the cross-check that says the
+position reference is sound (§4b).
+
+#### The sweep window, and why J2's squeeze did not recur
+
+§4b's usable band is `breakaway/A < kp < max_torque/A`, width `max_torque / breakaway`.
+J2's was 50/23 ≈ **2.2x** and its 15-point sweep returned nothing.  J3's is 20/4 ≈ **5x**,
+and an 18-point sweep at a 0.002 rev step lost **no point to saturation** — peak torque
+topped out at 18.9 Nm against the 20 Nm ceiling.  Lower friction widens the window at
+both ends.
+
+Chosen from it: **kp 12800, kd 160** (kd/kp = 0.0125, J1's bare ratio) — 0% overshoot and
+a 0.057 s rise, the only point clean on both.
+
+#### The overshoot was integral windup, and two wrong diagnoses came first
+
+Carrying J2's `ki 30000` onto J3 produced **3.8% overshoot** where J2 had none — five
+times the 0.7% J2 rejected as visible in frame.  Two explanations were tested and
+falsified before the right one:
+
+| hypothesis | prediction | result |
+|---|---|---|
+| underdamped | more kd damps it | kd over 4x did nothing; rise time 6x worse |
+| torque saturation (§5) | worst where `kp x A` exceeds the ceiling | overshoot *rose* as kp *fell*; the unsaturated rows were worst — 45.7% at kp 1600 |
+| **integral windup** | **scales with `ki/kp`** | **confirmed, monotonic** |
+
+| `ki` | `ki/kp` | overshoot @0.002 | @0.010 |
+|---|---|---|---|
+| 0 | 0 | 0.0% | 0.7% |
+| **2 500** | **0.20** | **0.0%** | **1.8%** |
+| 5 000 | 0.39 | 0.0% | 2.5% |
+| 10 000 | 0.78 | 1.5% | 4.8% |
+| 30 000 | 2.34 | 3.8% | — |
+
+J2 ran `ki 30000` against `kp 25600` — a ratio of **1.17**.  The same `ki` on J3's
+`kp 12800` is **2.34**, double the integral authority J2 validated.  **`ki` does not
+port between joints; `ki/kp` is the quantity that does.**
+
+#### Integral action IS optional here — §4b's rule does not survive low friction
+
+§4b says integral action is not optional, because J1 and J2 rest 12-14 arcmin out
+without it.  **J3 rests at 2.00 arcmin with `ki 0`**, already inside a 6′ budget, because
+the deadband is `friction/kp` and its friction is 8x lower.
+
+`ki 2500` was still chosen — but for the arm, not the bench.  J3 is gravity-loaded, and
+on an unloaded flange the integrator has almost nothing to correct, so these numbers
+understate what it will be worth once the elbow carries weight.
+
+`ilimit 9` clears the 5.6 Nm worst-case breakaway with the same ~1.6x margin J2's 35 gave
+against its 21.6.  **It does not clear J3's 12 Nm static holding torque**, which is what
+gravity will ask of the integrator once the arm is on — revisit it then.  §4b sizes
+`ilimit` against breakaway alone, which is right for a bench flange and not sufficient
+for a loaded joint.
+
+#### Final state, written to flash
+
+```
+rotor_to_output_ratio 0.0125    servopos [-0.25, +0.25] output rev (BENCH)
+kp 12800   kd 160   ki 2500   ilimit 9
+max_voltage 30     max_velocity 50     phase_invert 0
+Kv 299.91          resistance_ohm 0.0506   fit_metric 17.47
+```
+
+| step | resting error | overshoot |
+|---|---|---|
+| ±0.002 rev (0.72°) | **1.29′** (1.01-1.67) | **0.0%** |
+| ±0.010 rev (3.60°) | **0.38′** | 1.5% |
+
+Both inside a 6′ budget.  Bus held 24.00 V throughout; case 26 → 41 °C across the
+session.  The joint was **rezeroed before the window was written** — it had parked at
++0.4912 output rev after the open-loop probes, outside any ±0.25 window, which is §4
+step 9's trap and J2's exact experience.
+
+#### Open on J3
+
+- `servopos` is a **bench** value for a free flange, not J3's travel, and per §9 flash
+  must keep a bench window or NaN — never surveyed limits, which live in RAM as the
+  evidence that the axis was zeroed this power cycle.
+- `config.py` still declares `position_min 0.0 / position_max 0.025` joint rev, a
+  placeholder never checked against the machine.  **Survey it with
+  `travel.py --id 3 survey` once the elbow is on the arm** (§9); that also puts J3's zero
+  on a physical mark, which is what the `Confirm J3` handshake has been standing in for.
+  `hard_stop_to_center` stays unused — there is no stop on this joint.
+- Re-check `ilimit` against gravity load once the arm is mounted (above).
+- Breakaway was measured on a bare flange.  It will rise once the elbow carries the
+  wrist, and the cogging-dominated regime that broke the uniformity gate may not persist.

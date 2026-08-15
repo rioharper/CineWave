@@ -12,12 +12,18 @@ The control loop itself — startup, homing, E-Stop, fault recovery, playback �
 is covered by tests_sim.py, which runs it against the simulator in sim.py.
 """
 
+import os
 import time
 
+import calibration
 import config
 import demo
+from calibration import CalibrationError, JointTravel
 from config import (
     JOINT_DEFS,
+    declared_position_range,
+    travel_disagreement,
+    travel_source,
     DEFAULT_VELOCITY_LIMIT,
     GAMEPAD_DEADZONE,
     GAMEPAD_MAX_VELOCITY,
@@ -208,6 +214,127 @@ def test_joint_config():
             assert drive / jdef["gear_ratio"] <= MOTOR_PEAK_TORQUE, (
                 f"{label}: homing asks {drive / jdef['gear_ratio']:.2f} Nm of "
                 f"the rotor, motor peaks at {MOTOR_PEAK_TORQUE}")
+
+
+def _travel(**overrides) -> JointTravel:
+    """A plausible J1 survey: 54° of travel with zero near the middle."""
+    fields = dict(motor_id=1, label="J1 · Base",
+                  zero_mark="scribed line on the base flange",
+                  measured_min=-0.070, measured_max=0.080, margin=0.005,
+                  gear_ratio=80.0, surveyed_at="2026-08-15")
+    fields.update(overrides)
+    return JointTravel(**fields)
+
+
+def _pair_close(got, want, tolerance=1e-9):
+    return all(abs(a - b) < tolerance for a, b in zip(got, want))
+
+
+def test_travel_calibration():
+    """The margin turns a measurement into a limit, and a record that cannot be
+    re-established is rejected rather than stored."""
+    entry = _travel()
+    low, high = entry.limits()
+    assert _pair_close((low, high), (-0.065, 0.075)), (low, high)
+    assert abs(entry.span() - 0.140) < 1e-9
+    assert _pair_close(entry.margin_applied(), (0.005, 0.005))
+
+    # The zero mark always stays inside the commandable range. A joint that
+    # travels one way from zero — J3 — would otherwise come back with a range
+    # its own start pose falls outside of, and the control loop would spend
+    # every cycle clamping the target away from where the joint is standing.
+    one_way = _travel(measured_min=0.0, measured_max=0.05)
+    low, high = one_way.limits()
+    assert low == 0.0, low
+    assert abs(high - 0.045) < 1e-9, high
+    assert _pair_close(one_way.margin_applied(), (0.0, 0.005))
+
+    # Things that must not be storable, because each one is a calibration that
+    # would read as valid on the machine and point somewhere else.
+    for bad, why in (
+        (dict(measured_min=0.05), "zero outside the measured travel"),
+        (dict(measured_max=-0.01), "inverted travel"),
+        (dict(zero_mark="  "), "no description of the mark"),
+        (dict(margin=1.0), "margin eats the whole travel"),
+        (dict(margin=-0.01), "negative margin"),
+    ):
+        try:
+            _travel(**bad).validate()
+        except CalibrationError:
+            continue
+        raise AssertionError(f"accepted a calibration with {why}: {bad}")
+
+
+def test_travel_roundtrip_and_override(tmp="_travel_roundtrip.json"):
+    """A survey on file is what the whole stack drives to, and config.py's
+    declared numbers stay the reviewable record beside it."""
+    jdef = joint_def(1)
+    declared = declared_position_range(jdef)
+    assert position_range(jdef) == declared, "no calibration should mean no change"
+    assert travel_source(jdef) == "declared in config.py"
+    assert travel_disagreement(jdef) is None
+
+    saved_path = calibration.get_path()
+    try:
+        calibration.set_path(tmp)
+        entry = _travel()
+        calibration.save(entry)
+
+        # Survives the trip through JSON unchanged...
+        calibration.reload()
+        loaded = calibration.for_motor(1)
+        assert loaded == entry, (loaded, entry)
+
+        # ...and is what position_range() hands the control loop, which is what
+        # makes every reader — GUI sliders, keyframe clamping, the simulator —
+        # pick the measured travel up at once.
+        assert position_range(jdef) == entry.limits()
+        assert travel_source(jdef) == "surveyed 2026-08-15"
+
+        # config.py still declaring the old placeholder is not a fault, but it
+        # must be audible: cal/ is gitignored, so config.py is the only place
+        # the measurement is ever reviewed.
+        note = travel_disagreement(jdef)
+        assert note and "config.py still declares" in note, note
+
+        # A second joint's survey does not disturb the first.
+        calibration.save(_travel(motor_id=2, label="J2 · Shoulder",
+                                 measured_min=-0.03, measured_max=0.03))
+        assert calibration.for_motor(1) == entry
+        assert calibration.for_motor(2).measured_max == 0.03
+
+        # A joint whose declaration agrees needs no warning.
+        agreeing = dict(jdef)
+        agreeing["position_min"], agreeing["position_max"] = entry.limits()
+        assert travel_disagreement(agreeing) is None
+    finally:
+        calibration.set_path(saved_path)
+        calibration.reload()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+    assert position_range(jdef) == declared, "calibration leaked out of the test"
+
+
+def test_travel_zero_evidence():
+    """matches_servopos() is what control.py uses to tell whether an axis was
+    zeroed on this power cycle, so it has to be exact in both directions."""
+    entry = _travel()
+    low, high = entry.limits()
+
+    assert calibration.matches_servopos(entry, low, high)
+    # Float formatting through `conf set` must not read as disagreement.
+    assert calibration.matches_servopos(entry, low + 1e-9, high - 1e-9)
+
+    # NaN — the state a controller is in after a power cycle, and the one that
+    # means "this axis does not know where it is".
+    assert not calibration.matches_servopos(entry, None, None)
+    assert not calibration.matches_servopos(entry, low, None)
+    # Someone else's window, e.g. J2's ±0.25 bench value.
+    assert not calibration.matches_servopos(entry, -0.25, 0.25)
+    # The measured travel without the margin taken off is close, and wrong.
+    assert not calibration.matches_servopos(
+        entry, entry.measured_min, entry.measured_max)
 
 
 def test_gear_ratio_preflight():

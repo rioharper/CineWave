@@ -16,7 +16,16 @@ torques are Nm at the joint.  Nothing here is rotor-referenced.
 That is a change from the original convention, and the reason is that the
 reduction now lives on the controller.  See "Where the reduction lives" below
 before editing anything.
+
+A MEASURED TRAVEL BEATS A DECLARED ONE
+    position_min/position_max here are what a joint is *declared* to travel.
+    Where cal/joint-travel.json carries a survey for that joint, position_range()
+    returns the measured travel instead — see the note above JOINT_DEFS and
+    calibration.py.  The declared numbers stay as the reviewable record; run
+    `python3 src/travel.py --id N show` to see whether the two still agree.
 """
+
+import calibration
 
 # ─── Where the reduction lives ───────────────────────────────────────────────
 #
@@ -112,11 +121,12 @@ JOINT_DEFS = [
         "label": "J3 · Elbow",
         "motor_id": 3,
         "design_torque": 25.0,    # Nm at the joint (12 Nm static x 2.0)
-        # HD-17 ratio is not recorded in the thesis. 80:1 is assumed, which
-        # errs low on the rotor demand — VERIFY against the drive's label.
-        # Once the controller ratio is set from this number, a wrong value here
-        # is no longer just a display error: the preflight will match a wrong
-        # ratio to a wrong ratio and pass.
+        # VERIFIED 2026-08-14 against the drive's label: the HD-17 is 80:1.
+        # The controller arrived carrying rotor_to_output_ratio 0.02 (1/50),
+        # which was a stale wrong number, not evidence of a 50:1 drive — it is
+        # now 0.0125. Kept as a warning: a wrong value here is not just a
+        # display error, because control.py's preflight compares config against
+        # the controller and would match a wrong ratio to a wrong ratio.
         "gear_ratio": 80.0,       # → asks 0.3125 Nm of the rotor
         "hard_stop_to_center": 0.00875,   # joint rev
         "position_min": 0.0,      # travels one way from zero only
@@ -163,10 +173,23 @@ JOINT_DEFS = [
 # before widening them.  Widening is the dangerous direction: these numbers are
 # the only thing standing between a bad keyframe and a hard stop.
 #
+# MEASURING THEM IS WHAT travel.py IS FOR.  None of these three has a hard stop,
+# so the travel cannot be found automatically the way J4's is — an operator jogs
+# the joint to each end under a torque ceiling and marks it:
+#
+#     python3 src/travel.py --id 1 survey
+#
+# That writes cal/joint-travel.json, which position_range() below prefers over
+# the declared numbers, and prints a JOINT_DEFS block to paste back up here so
+# the reviewable record catches up with the machine.  Until a joint is surveyed
+# it keeps the placeholder above, which is the conservative direction.
+#
 # The controllers additionally carry their own `servopos.position_min/max`,
-# which is a separate, lower-level guard.  J2's is currently a bench value of
-# ±0.25 joint rev for a bare output flange — far wider than the ±0.01875 here,
-# so this file is the binding limit today.  Both need narrowing to real travel.
+# which is a separate, lower-level guard.  Before a survey it holds a bench
+# value — J2's is ±0.25 joint rev for a bare output flange, far wider than the
+# ±0.01875 here — so this file is the binding limit.  After one, travel.py
+# stamps the surveyed limits into servopos at every zeroing, and control.py
+# reads them back as its evidence that the axis was zeroed this power cycle.
 
 # ─── Staged Joints ───────────────────────────────────────────────────────────
 #
@@ -269,14 +292,61 @@ DEFAULT_SLEW_RATE = 0.05
 DEFAULT_POSITION_LIMIT = 999.0
 
 
+def declared_position_range(jdef: dict) -> tuple[float, float]:
+    """(min, max) exactly as JOINT_DEFS declares it, ignoring any survey."""
+    return (jdef.get("position_min", -DEFAULT_POSITION_LIMIT),
+            jdef.get("position_max", DEFAULT_POSITION_LIMIT))
+
+
 def position_range(jdef: dict) -> tuple[float, float]:
     """(min, max) commandable position in JOINT rev for a JOINT_DEFS entry.
 
     The single reader of position_min/position_max, so nothing else has to
-    remember that the range may be asymmetric (J3 travels one way from zero).
+    remember that the range may be asymmetric (J3 travels one way from zero) or
+    that a surveyed joint overrides what this file declares.
+
+    A survey wins, when there is one.  It is a measurement of the machine, made
+    through a checked gear ratio and with a margin already taken off, whereas
+    the declared numbers on J1-J3 are placeholders nobody has stood next to the
+    arm and confirmed.  The declared value stays the reviewable record and is
+    still what an unsurveyed joint gets; travel_disagreement() is what makes
+    the two drifting apart audible instead of silent.
     """
-    return (jdef.get("position_min", -DEFAULT_POSITION_LIMIT),
-            jdef.get("position_max", DEFAULT_POSITION_LIMIT))
+    entry = calibration.for_motor(jdef["motor_id"])
+    if entry is not None:
+        return entry.limits()
+    return declared_position_range(jdef)
+
+
+def travel_source(jdef: dict) -> str:
+    """Where this joint's travel came from, for a status line or a log."""
+    entry = calibration.for_motor(jdef["motor_id"])
+    if entry is None:
+        return "declared in config.py"
+    return f"surveyed {entry.surveyed_at}" if entry.surveyed_at else "surveyed"
+
+
+def travel_disagreement(jdef: dict, tolerance: float = 1e-6) -> str | None:
+    """None if the survey and the declaration agree, else a message saying how.
+
+    Not a fault.  The survey is in force either way — this exists so a stale
+    JOINT_DEFS block cannot quietly become the number a reader believes while
+    the arm is being driven by a different one.  cal/ is gitignored, so this
+    file is the only place the measurement is ever reviewed.
+    """
+    entry = calibration.for_motor(jdef["motor_id"])
+    if entry is None:
+        return None
+    surveyed_min, surveyed_max = entry.limits()
+    declared_min, declared_max = declared_position_range(jdef)
+    if (abs(surveyed_min - declared_min) <= tolerance
+            and abs(surveyed_max - declared_max) <= tolerance):
+        return None
+    return (f"{jdef['label']}: driving the surveyed travel "
+            f"[{surveyed_min:+.5f}, {surveyed_max:+.5f}] joint rev, but "
+            f"config.py still declares [{declared_min:+.5f}, "
+            f"{declared_max:+.5f}]. Paste the block from "
+            f"`python3 src/travel.py --id {jdef['motor_id']} show`.")
 
 
 def joint_def(motor_id: int) -> dict:

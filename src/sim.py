@@ -15,6 +15,9 @@ What is simulated:
       brakes into its target instead of sailing past it
     * a virtual hard stop on every joint with needs_homing=True, so the homing
       state machine really does seek, stall, confirm, rezero and center
+    * a mechanical end of travel on every joint, whether it homes or not, so a
+      joint asked for a pose it cannot reach stalls with the torque up instead
+      of gliding there — which is the signature travel.py's survey reads
     * `d rezero 0` and `conf set servopos.position_*`, which is what makes
       homing's two-stage zeroing and the firmware travel limits observable
     * gravity droop on the loaded joints while they are stopped, so the E-Stop
@@ -34,6 +37,7 @@ import time
 import types
 from typing import Optional
 
+import calibration
 from config import (
     DEFAULT_ACCEL_LIMIT,
     DEFAULT_JOINT_TORQUE,
@@ -62,11 +66,25 @@ SIM_HARD_STOP_DISTANCE = 0.6   # rotor rev from the startup pose to the stop.
                                # Only sets how far the homing seek travels; the
                                # stop still lands at −hard_stop_to_center in
                                # post-homing coordinates, same as the real one.
+SIM_TRAVEL = 12.0              # rotor rev each way from the startup pose before
+                               # the joint runs out of machine. Every joint has
+                               # one of these — a homing joint's modelled hard
+                               # stop just replaces it on the side the seek
+                               # travels. Through 80:1 it is 54° of joint, which
+                               # is far wider than J1-J3's declared limits (so
+                               # nothing that drives to a configured limit
+                               # notices it) and narrow enough that travel.py's
+                               # survey finds it inside the default excursion
+                               # cap. It is a made-up number: the point is that
+                               # travel ENDS somewhere, not where.
 SIM_INERTIA = 0.015            # rotor Nm per rev/s² — sets how torque reads
                                # under acceleration
 SIM_FRICTION = 0.02            # rotor Nm of Coulomb friction, opposes motion
 SIM_DROOP_RATE = 0.08          # rev/s a gravity-loaded joint slides when the
                                # motor is stopped or faulted
+SIM_KT = 0.06                  # Nm per amp at the rotor, roughly an mj5208 —
+                               # only used to turn a simulated torque back into
+                               # a plausible q-current for the diagnostics
 
 # Constant rotor-side bias standing in for gravity on the joints that carry the
 # arm's weight. Not an angle-dependent model — just enough load that torque
@@ -88,6 +106,10 @@ class Register:
     POSITION = 0x001
     VELOCITY = 0x002
     TORQUE = 0x003
+    Q_CURRENT = 0x004
+    VOLTAGE = 0x00d
+    TEMPERATURE = 0x00e
+    FAULT = 0x00f
 
 
 # Resolution sentinels. The simulator accepts them and ignores them — every
@@ -176,14 +198,27 @@ class SimJoint:
         # the honest bound — past that the real arm is on its end stop anyway.
         self.floor = position_range(jdef)[0] if jdef else None
 
+        # Where the joint runs out of machine, in the raw frame. Every joint
+        # gets a pair, because every real joint has one — J1-J3's is structure
+        # and cable rather than a stop you can home into, but the arm stops
+        # there just the same, and that is what travel.py's survey walks up to.
+        reach = SIM_TRAVEL / ratio
+        self.stop_low = -reach
+        self.stop_high = reach
+
         # A virtual hard stop, only where JOINT_DEFS says one exists. The sign
-        # of homing_velocity is the direction the seek travels to find it.
+        # of homing_velocity is the direction the seek travels to find it, and
+        # it sits much closer than `reach`, so it replaces that bound.
         self.hard_stop: Optional[float] = None
         self.stop_direction = 0.0
         if jdef.get("needs_homing"):
             self.stop_direction = _sign(jdef.get("homing_velocity", -0.5)) or -1.0
             self.hard_stop = (self.stop_direction
                               * SIM_HARD_STOP_DISTANCE / ratio)
+            if self.stop_direction < 0:
+                self.stop_low = self.hard_stop
+            else:
+                self.stop_high = self.hard_stop
 
     # ── Reported state ───────────────────────────────────────────────────
 
@@ -192,11 +227,20 @@ class SimJoint:
         return self.raw - self.offset
 
     def values(self) -> dict:
+        # Bus voltage, temperature and the fault code are constants standing in
+        # for a healthy controller. They exist because the diagnostics in
+        # tune.py and travel.py abort on them, and a guard that cannot read its
+        # own abort condition is not being exercised at all.
         return {
             Register.MODE: self.mode,
             Register.POSITION: self.position,
             Register.VELOCITY: self.velocity,
             Register.TORQUE: self.torque,
+            # torque / Kt, back at the rotor where the current actually flows.
+            Register.Q_CURRENT: abs(self.torque) * self._ratio / SIM_KT,
+            Register.VOLTAGE: 24.0,
+            Register.TEMPERATURE: 30.0,
+            Register.FAULT: 32 if self.mode == MODE_FAULT else 0,
         }
 
     # ── Clock ────────────────────────────────────────────────────────────
@@ -302,13 +346,26 @@ class SimJoint:
         which is the right answer for an uncommissioned axis and the wrong one
         for a simulated arm that is meant to be ready.
 
-        Override it through the normal `conf set` path to exercise the
-        preflight's failure branch.
+        servopos gets the same treatment for the same reason: a simulated arm
+        stands in for one an operator has already zeroed on its witness mark
+        (docs/motor-commissioning.md §9), so a surveyed joint reports the
+        surveyed limits and control.py's travel preflight passes. `conf set`
+        them to NaN to exercise the not-zeroed-since-power-up branch.
+
+        An unknown key answers "0" the way the firmware would for an integer
+        setting — but servopos is not one of those, and answering 0 there would
+        read as a joint clamped to a single point rather than an unset limit.
         """
         if key in self.conf:
             return self.conf[key]
         if key == "motor_position.rotor_to_output_ratio":
             return f"{self._ratio:.6f}"
+        if key in ("servopos.position_min", "servopos.position_max"):
+            entry = calibration.for_motor(self.motor_id)
+            if entry is None:
+                return "nan"
+            low, high = entry.limits()
+            return f"{low if key.endswith('min') else high}"
         return "0"
 
     # ── Internals ────────────────────────────────────────────────────────
@@ -325,24 +382,29 @@ class SimJoint:
         self._clamp_to_stop()
 
     def _apply_hard_stop(self, desired_v: float, max_torque: float):
-        if self.hard_stop is None or not self._past_stop():
+        if not self._past_stop():
             return
-        self.raw = self.hard_stop
-        self.velocity = 0.0
+        into = self._clamp_to_stop()
         # Stalled against the stop: full torque budget, going nowhere. This is
         # exactly the signature homing.py watches for (|vel| under
-        # stall_velocity_threshold, |torque| over stall_torque_threshold).
-        self.torque = max_torque * (_sign(desired_v) or self.stop_direction)
+        # stall_velocity_threshold, |torque| over stall_torque_threshold) and
+        # the one travel.py reads as a possible end of travel.
+        self.torque = max_torque * (_sign(desired_v) or into)
 
-    def _clamp_to_stop(self):
-        if self.hard_stop is not None and self._past_stop():
-            self.raw = self.hard_stop
+    def _clamp_to_stop(self) -> float:
+        """Pin the joint at whichever bound it has passed. Returns its sign."""
+        if self.raw <= self.stop_low:
+            self.raw = self.stop_low
             self.velocity = 0.0
+            return -1.0
+        if self.raw >= self.stop_high:
+            self.raw = self.stop_high
+            self.velocity = 0.0
+            return 1.0
+        return 0.0
 
     def _past_stop(self) -> bool:
-        if self.stop_direction < 0:
-            return self.raw <= self.hard_stop
-        return self.raw >= self.hard_stop
+        return self.raw <= self.stop_low or self.raw >= self.stop_high
 
     def _apply_firmware_limits(self, target: float) -> float:
         low = self._conf_limit("servopos.position_min")
@@ -354,12 +416,15 @@ class SimJoint:
         return target
 
     def _conf_limit(self, key: str) -> Optional[float]:
-        """A firmware travel limit, or None for unset / NaN (= no limit)."""
-        raw = self.conf.get(key)
-        if raw is None:
-            return None
+        """A firmware travel limit, or None for unset / NaN (= no limit).
+
+        Read through conf_get() rather than out of `self.conf`, so the limit
+        this enforces is the one it reports. A surveyed joint reports the
+        surveyed travel whether or not anything has `conf set` it this session
+        — a controller carrying it in RAM clamps to it, and so does this.
+        """
         try:
-            value = float(raw)
+            value = float(self.conf_get(key))
         except ValueError:
             return None
         return None if math.isnan(value) else value

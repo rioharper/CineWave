@@ -8,7 +8,8 @@ tests.py covers the moteus-free logic. This runs the *real* control loop from
 control.py against the simulator in sim.py, with no GUI and no hardware, and
 checks the things that used to need the arm attached: the startup handshake,
 hard-stop homing, slider slew limiting, the E-Stop re-sync, fault recovery,
-and keyframe playback driving the joints.
+keyframe playback driving the joints, and travel.py's jog session finding the
+end of a joint's travel.
 
 Takes ~20 s, most of it homing and playback running in real time.
 """
@@ -22,8 +23,13 @@ import sim
 
 sim.install()   # must precede the control/homing imports below
 
+import moteus
+
+import calibration
 import config
 import demo
+import travel
+from calibration import JointTravel
 from config import (
     DEFAULT_VELOCITY_LIMIT,
     JOINT_DEFS,
@@ -34,6 +40,11 @@ from config import (
 from control import control_loop
 from keyframes import EaseType, Keyframe
 from models import InputMode, SharedState
+
+# Ignore whatever this particular machine has surveyed. These tests assert
+# against the declared travel in config.py, and a real cal/joint-travel.json
+# sitting on the Pi would quietly move every one of those numbers.
+calibration.set_path("_tests_sim_no_calibration.json")
 
 # The full six-axis arm, same as `main.py --sim`. Homing here is virtual, so
 # the staged joints' unmeasured hard stops cost nothing and their startup path
@@ -316,6 +327,161 @@ def test_gamepad_mode_integrates_velocity():
         time.sleep(1.5)
         assert rig.joint(1).target_rev <= at(1, 1.0) + 1e-6, \
             "J1 walked past its limit"
+
+
+# ─── travel.py ───────────────────────────────────────────────────────────────
+
+async def _jog_to_end(session, direction: int, timeout: float = 15.0) -> float:
+    """Jog one way until the joint stops following. Returns where it stopped."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        session.nudge(direction)
+        await session.tick()
+        if session.stalled:
+            return session.mark("max" if direction > 0 else "min")
+        await asyncio.sleep(travel.LOOP_PERIOD)
+    raise AssertionError(
+        f"J{session.jdef['motor_id']} never reached the end of its travel "
+        f"(got to {session.position:+.4f} rev)")
+
+
+async def _survey(motor_id: int, **kwargs) -> travel.JogSession:
+    """Drive the survey the way an operator's keystrokes would: out to one end,
+    out to the other, then back to a pose to call zero."""
+    jdef = joint_def(motor_id)
+    controller = moteus.Controller(id=motor_id)
+    session = travel.JogSession(controller, moteus.Stream(controller), jdef,
+                                step=0.002, **kwargs)
+    await session.open()
+    try:
+        await _jog_to_end(session, +1)
+        await _jog_to_end(session, -1)
+
+        # Back to roughly the middle, and call that the witness mark.
+        middle = (session.marks["min"] + session.marks["max"]) / 2
+        deadline = time.monotonic() + 15.0
+        while session.position < middle and time.monotonic() < deadline:
+            session.nudge(+1)
+            await session.tick()
+            await asyncio.sleep(travel.LOOP_PERIOD)
+        session.mark("zero")
+        return session
+    finally:
+        await session.close()
+
+
+def test_travel_survey_finds_the_end_of_travel():
+    """A joint with no hard stop gets its travel measured by being driven to
+    each end of the machine — which is all `survey` is."""
+    sim.reset()
+    session = asyncio.run(_survey(1, excursion=0.25))
+
+    # The simulator's J1 runs out of machine at +/-SIM_TRAVEL rotor rev. The
+    # survey should land on that, to within the step it was creeping in.
+    modelled = sim.joint(1)
+    for name, expected in (("max", modelled.stop_high),
+                           ("min", modelled.stop_low)):
+        found = session.marks[name]
+        assert abs(found - expected) < 4 * session.step, (
+            f"{name} marked at {found:+.4f}, the joint actually stops at "
+            f"{expected:+.4f}")
+
+    # Marking stops the servo leaning on the limit it just found.
+    assert abs(session.target - session.position) < 1e-9
+
+    # The marks become a calibration the same way cmd_survey builds one, and
+    # it has to survive validation — which is what says the three marks are a
+    # coherent description of a joint.
+    zero = session.marks["zero"]
+    entry = JointTravel(
+        motor_id=1, label=joint_def(1)["label"], zero_mark="test fixture",
+        measured_min=min(session.marks["min"] - zero, 0.0),
+        measured_max=max(session.marks["max"] - zero, 0.0),
+        margin=0.005, gear_ratio=joint_def(1)["gear_ratio"],
+        surveyed_at="2026-08-15")
+    entry.validate()
+
+    low, high = entry.limits()
+    assert entry.measured_min < low < high < entry.measured_max, entry
+    # The whole point of the exercise: the real travel is nothing like the
+    # placeholder config.py carries for this joint.
+    declared = config.declared_position_range(joint_def(1))
+    assert entry.span() > 4 * (declared[1] - declared[0]), (
+        f"surveyed {entry.span():.4f} rev vs declared "
+        f"{declared[1] - declared[0]:.4f} — the fixture is not exercising "
+        f"anything")
+
+
+def test_travel_jog_is_bounded():
+    """The jog refuses to leave the excursion cap, whatever the keyboard does.
+
+    On a joint with no hard stop the thing a runaway jog reaches is the arm's
+    own structure, so this is the backstop that has to hold even when the
+    simulated joint would happily keep going.
+    """
+    sim.reset()
+
+    async def run():
+        controller = moteus.Controller(id=1)
+        session = travel.JogSession(controller, moteus.Stream(controller),
+                                    joint_def(1), step=0.002, excursion=0.02)
+        await session.open()
+        refusal = None
+        for _ in range(200):
+            refusal = session.nudge(+1) or refusal
+            await session.tick()
+            await asyncio.sleep(travel.LOOP_PERIOD)
+        await session.close()
+        return session, refusal
+
+    session, refusal = asyncio.run(run())
+    assert refusal and "excursion" in refusal, refusal
+    assert session.target <= 0.02 + 1e-9, session.target
+    # And the cap binds well inside where the machine would have stopped it.
+    assert session.position < sim.joint(1).stop_high
+
+
+def test_travel_zero_gates_startup():
+    """A surveyed joint that has not been zeroed since power-up stops the
+    control loop, and a zeroed one is not quietly rezeroed out from under."""
+    motor_id = MANUAL_HOME_MOTOR_ID          # J3: handled first, in phase 0
+    entry = JointTravel(
+        motor_id=motor_id, label=joint_def(motor_id)["label"],
+        zero_mark="test fixture: scribed line on the elbow housing",
+        measured_min=-0.02, measured_max=0.08, margin=0.005,
+        gear_ratio=joint_def(motor_id)["gear_ratio"], surveyed_at="2026-08-15")
+    calibration.use({motor_id: entry})
+    try:
+        # ── Not zeroed: servopos is what a power cycle leaves behind ──
+        rig = Rig()
+        sim.joint(motor_id).conf["servopos.position_min"] = "nan"
+        sim.joint(motor_id).conf["servopos.position_max"] = "nan"
+        with rig:
+            wait_until(lambda: "Travel preflight" in rig.state.get_status(),
+                       10.0, "the travel preflight to refuse")
+            assert not rig.state.is_homing_complete(), (
+                "the loop carried on past a joint that does not know where it is")
+
+        # ── Zeroed: the simulator reports the surveyed limits, as a
+        # controller carrying them in RAM would ──
+        rig = Rig()
+        # Somewhere other than zero, so a rezero would be unmissable.
+        sim.joint(motor_id).raw = 0.01
+        with rig:
+            wait_until(lambda: motor_id in rig.state.get_joint_snapshot(),
+                       10.0, "the control loop to register its joints")
+            wait_until(lambda: rig.joint(motor_id).homed, 15.0,
+                       f"J{motor_id} to come up in phase 0")
+            assert "zeroed on its mark" in rig.state.get_status(), \
+                rig.state.get_status()
+            # THE check: `d rezero` moves the simulator's offset, and moving it
+            # here would take zero off the operator's witness mark and put it
+            # wherever the arm happened to be standing.
+            assert sim.joint(motor_id).offset == 0.0, (
+                f"J{motor_id} was rezeroed at startup, discarding the zero "
+                f"travel.py established on the mark")
+    finally:
+        calibration.reload()
 
 
 if __name__ == "__main__":

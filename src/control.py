@@ -26,11 +26,13 @@ Fault recovery:
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 import time
 
 import moteus
 
+import calibration
 from config import (
     JOINT_DEFS,
     MANUAL_HOME_MOTOR_ID,
@@ -43,6 +45,7 @@ from config import (
     joint_torque_limit,
     position_range,
     ratio_mismatch,
+    travel_disagreement,
 )
 from gamepad import get_gamepad_velocity
 from homing import home_joint, JointHomingConfig, HomingError
@@ -60,6 +63,30 @@ FAULT_MESSAGE_HOLD = 3.0    # seconds
 
 def _max_torque(motor_id: int) -> float:
     return joint_torque_limit(joint_def(motor_id))
+
+
+async def _read_conf(console, key: str) -> str:
+    """Read one firmware setting.
+
+    `conf get` returns a bare value with no trailing OK, so the normal
+    command() wait never returns — see motor-commissioning.md §6.
+    """
+    raw = await asyncio.wait_for(console.command(
+        f"conf get {key}\n".encode(), allow_any_response=True), 2.0)
+    return raw.decode().strip()
+
+
+def _as_limit(raw: str) -> float | None:
+    """A servopos value as a float, or None for NaN / unset / unparseable.
+
+    NaN is how the firmware spells "no limit on this side", so it collapses to
+    the same None as an unreadable value — neither is a travel limit.
+    """
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return None if math.isnan(value) else value
 
 
 async def _verify_gear_ratios(transport) -> None:
@@ -82,12 +109,8 @@ async def _verify_gear_ratios(transport) -> None:
         try:
             console = moteus.Stream(moteus.Controller(
                 id=jdef["motor_id"], transport=transport))
-            # `conf get` returns a bare value with no trailing OK, so the normal
-            # command() wait never returns — see motor-commissioning.md §6.
-            raw = await asyncio.wait_for(console.command(
-                b"conf get motor_position.rotor_to_output_ratio\n",
-                allow_any_response=True), 2.0)
-            actual = float(raw.decode().strip())
+            actual = float(await _read_conf(
+                console, "motor_position.rotor_to_output_ratio"))
         except Exception as exc:
             problems.append(f"{label}: could not read rotor_to_output_ratio "
                             f"({type(exc).__name__}: {exc})")
@@ -99,6 +122,80 @@ async def _verify_gear_ratios(transport) -> None:
     if problems:
         raise RuntimeError(
             "gear-ratio preflight failed — refusing to command any joint:\n  "
+            + "\n  ".join(problems))
+
+
+async def _verify_travel_zero(transport) -> None:
+    """Refuse to drive a surveyed joint that has not been zeroed since power-up.
+
+    J1-J3 have no hard stop, so nothing on the machine can tell the software
+    where the joint is standing.  An operator establishes that by parking the
+    arm on a physical mark and running `travel.py --id N zero`, which rezeros
+    the controller there and stamps the surveyed travel into servopos.
+
+    servopos is therefore the evidence, and the argument is:
+
+        travel.py writes those limits in RAM and never to flash
+        RAM config does not survive a power cycle
+        so finding them there means somebody zeroed this axis on this power
+        cycle, against the mark the survey was measured from
+
+    It is an inference, not a proof — flashing the limits would break it, which
+    is why travel.py refuses to and §9 says so.  What it protects against is
+    the failure that has no other signature: a surveyed joint whose limits are
+    perfectly correct numbers measured from a pose the arm is no longer in, so
+    every one of them points somewhere else on the machine.
+
+    A joint with no calibration is not checked. It keeps the old behaviour —
+    config.py's declared limits, zero taken wherever it powered up — because
+    that is all an unsurveyed joint has ever had.
+
+    Neither is a joint that homes: its zero comes from a hard stop a few
+    seconds from now, not from an operator's mark, and homing stamps the same
+    limits itself once it gets there. travel.py refuses to survey one for the
+    same reason, so this is the second of two locks on the same door.
+    """
+    problems, notes = [], []
+    for jdef in JOINT_DEFS:
+        entry = calibration.for_motor(jdef["motor_id"])
+        if entry is None or jdef.get("needs_homing"):
+            continue
+
+        disagreement = travel_disagreement(jdef)
+        if disagreement:
+            notes.append(disagreement)
+
+        try:
+            console = moteus.Stream(moteus.Controller(
+                id=jdef["motor_id"], transport=transport))
+            position_min = _as_limit(
+                await _read_conf(console, "servopos.position_min"))
+            position_max = _as_limit(
+                await _read_conf(console, "servopos.position_max"))
+        except Exception as exc:
+            problems.append(f"{jdef['label']}: could not read servopos "
+                            f"({type(exc).__name__}: {exc})")
+            continue
+
+        if not calibration.matches_servopos(entry, position_min, position_max):
+            low, high = entry.limits()
+            carrying = ", ".join("NaN" if v is None else f"{v:+.5f}"
+                                 for v in (position_min, position_max))
+            problems.append(
+                f"{jdef['label']}: surveyed {entry.surveyed_at} with travel "
+                f"[{low:+.5f}, {high:+.5f}] joint rev, but the controller is "
+                f"carrying servopos [{carrying}] — so this "
+                f"axis has not been zeroed since it was last powered up, and "
+                f"its limits point at a pose the arm is no longer in. Park it "
+                f"on its mark ({entry.zero_mark}) and run:\n"
+                f"      python3 src/travel.py --id {jdef['motor_id']} zero")
+
+    for note in notes:
+        print(f"[CTRL] {note}")
+
+    if problems:
+        raise RuntimeError(
+            "travel preflight failed — refusing to command any joint:\n  "
             + "\n  ".join(problems))
 
 
@@ -157,6 +254,18 @@ async def control_loop(state: SharedState):
         state.set_status("Gear-ratio preflight failed — see console")
         return
 
+    # ── Preflight: a surveyed joint must know where it is ────────────────
+    # Second because it is the weaker claim: the ratio check above is what
+    # makes a joint-unit number mean anything at all, and this one only asks
+    # whether the frame those numbers are measured in is still current.
+    try:
+        state.set_status("Verifying travel calibration...")
+        await _verify_travel_zero(transport)
+    except (RuntimeError, calibration.CalibrationError) as exc:
+        print(f"[CTRL] {exc}")
+        state.set_status("Travel preflight failed — see console")
+        return
+
     # ── Phase 0: Hold the manual-home joint and wait for confirmation ────
 
     try:
@@ -173,11 +282,17 @@ async def control_loop(state: SharedState):
             await controller.set_stop()
             await asyncio.sleep(0.1)
 
-            # Take the current position as zero — there is no hard stop here.
             console = moteus.Stream(controller)  # moteus console, not stream.py
             await asyncio.sleep(0.02)
-            await console.command(b"d rezero 0\n")
-            await asyncio.sleep(0.05)
+            # Take the current position as zero — there is no hard stop here.
+            # Unless the joint has been surveyed, in which case travel.py has
+            # already put zero on a physical mark and the preflight has just
+            # confirmed the controller is still carrying it. Rezeroing would
+            # move zero to wherever the arm happens to be standing and quietly
+            # invalidate every limit measured from the mark.
+            if calibration.for_motor(motor_id) is None:
+                await console.command(b"d rezero 0\n")
+                await asyncio.sleep(0.05)
             await console.command(b"d stop\n")
             await asyncio.sleep(0.05)
 
@@ -195,8 +310,16 @@ async def control_loop(state: SharedState):
             controllers[motor_id] = controller
             state.update_joint(motor_id, homed=True, enabled=True)
 
-            state.set_status(f"Position {label} by hand, then click "
-                             f"Confirm J{MANUAL_HOME_MOTOR_ID}...")
+            # A surveyed joint is already standing on its zero mark, so the
+            # handshake stops being "place it" and becomes "confirm it" — the
+            # gate the wrist joints wait behind either way, since homing them
+            # with the elbow in an unknown pose can collide.
+            if calibration.for_motor(motor_id) is not None:
+                state.set_status(f"{label} zeroed on its mark — click "
+                                 f"Confirm J{MANUAL_HOME_MOTOR_ID} to continue")
+            else:
+                state.set_status(f"Position {label} by hand, then click "
+                                 f"Confirm J{MANUAL_HOME_MOTOR_ID}...")
             while not state.is_manual_home_confirmed() and not state.should_shutdown():
                 result = await controller.set_position(
                     position=state.get_target(motor_id), velocity=0.5,
@@ -301,15 +424,24 @@ async def control_loop(state: SharedState):
         await controller.set_stop()
         await asyncio.sleep(0.1)
 
-        # Software enforces the JOINT_DEFS range for these; firmware limits
-        # stay off so a rezero at an arbitrary pose cannot lock the joint out.
-        console = moteus.Stream(controller)
-        await console.command(b"conf set servopos.position_min NaN\n")
-        await asyncio.sleep(0.02)
-        await console.command(b"conf set servopos.position_max NaN\n")
-        await asyncio.sleep(0.02)
-        await console.command(b"d rezero 0\n")
-        await asyncio.sleep(0.05)
+        # A surveyed joint arrives already zeroed on its mark, with the
+        # surveyed travel in servopos — which the preflight has just verified.
+        # Leave both alone: rezeroing would move zero to wherever the arm is
+        # standing, and clearing servopos would throw away the firmware-level
+        # half of the guard for no gain.
+        #
+        # Without a survey, the old behaviour stands: zero is wherever the
+        # joint powered up, software enforces the JOINT_DEFS range, and the
+        # firmware limits stay off so a rezero at an arbitrary pose cannot
+        # lock the joint out of its own travel.
+        if calibration.for_motor(motor_id) is None:
+            console = moteus.Stream(controller)
+            await console.command(b"conf set servopos.position_min NaN\n")
+            await asyncio.sleep(0.02)
+            await console.command(b"conf set servopos.position_max NaN\n")
+            await asyncio.sleep(0.02)
+            await console.command(b"d rezero 0\n")
+            await asyncio.sleep(0.05)
 
         controllers[motor_id] = controller
         state.update_joint(motor_id, homed=True, enabled=True)

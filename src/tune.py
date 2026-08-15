@@ -91,6 +91,33 @@ LIMIT_MAX_VELOCITY = 96
 # is diagnostic on its own and needs no datasheet.
 BREAKAWAY_SPREAD_LIMIT = 2.5      # max/min across probe sites
 
+# ...but max/min is only meaningful while drive stiction is the thing being
+# measured.  Below roughly BARE_PROBE_TORQUE the probe is measuring the MOTOR,
+# not the transmission: mj5208 cogging is not reliably escaped under 0.10 Nm
+# (see BARE_PROBE_TORQUE above, measured on J1), so a drive whose breakaway is
+# under that reads its own rotor detents instead of its preload.
+#
+# Two things then randomise the rotor's electrical angle between probes, so
+# consecutive probes at the "same" place sample different points of the cogging
+# cycle:
+#
+#   PROBE_MOVE 0.05 rotor rev of breakaway travel = 126 deg elec at 7 pole pairs
+#   returning to an output position leaves breakaway/kp of residual, which on
+#   J3 was 4.7e-4 output rev = 0.038 rotor rev = another ~94 deg elec
+#
+# Measured on J3 (HD-17 80:1, 2026-08-14): probing ONE position eight times
+# spread 2.00x, against this 2.5x limit, on a joint whose output flange is
+# smooth by hand.  Six distinct positions spread 2.55x -- an sd only 1.42x the
+# single-position noise floor.  The ratio test cannot pass on a drive this free
+# whatever its condition, and J4/J5 (5:1 capstans) will read freer still.
+#
+# So gate on ratio only where the ratio is well conditioned, and on ABSOLUTE
+# spread below that.  Absolute spread stays diagnostic at any magnitude: J2
+# healthy spanned 0.060 Nm, J3 0.050, while J1's genuine binding ran 0.20 Nm to
+# immovable past 0.35 -- an absolute spread over 0.15.
+COGGING_FLOOR_NM_ROTOR = BARE_PROBE_TORQUE
+ABS_SPREAD_LIMIT_NM = 0.10        # rotor Nm, max-min, used below the floor
+
 # Magnitude is the weaker gate because it needs the drive's own number to mean
 # anything.  Harmonic drive no-load starting torque is specified at the INPUT
 # (wave generator), so that is the frame to compare in -- converting to the
@@ -416,15 +443,33 @@ async def cmd_check(controller, stream, args) -> dict:
           f"spread {spread:.2f}x")
 
     # Uniformity first -- it is the gate that does not depend on a datasheet.
-    if spread > BREAKAWAY_SPREAD_LIMIT:
+    # Which uniformity statistic applies depends on whether the drive's stiction
+    # is even the dominant term; see COGGING_FLOOR_NM_ROTOR.
+    absolute = high - low
+    if low < COGGING_FLOOR_NM_ROTOR:
+        print(f"  breakaway is under {COGGING_FLOOR_NM_ROTOR} Nm at the rotor, so "
+              "these probes are dominated by mj5208 cogging rather than by the "
+              "drive -- judging spread in absolute Nm, not as a ratio")
+        if absolute > ABS_SPREAD_LIMIT_NM:
+            raise RuntimeError(
+                f"BINDING: breakaway spans {absolute:.3f} Nm at the rotor "
+                f"({low:.3f}-{high:.3f}), over the {ABS_SPREAD_LIMIT_NM} Nm "
+                "limit. Too free for the ratio test to mean anything, but a "
+                "spread this wide in absolute terms is still a local "
+                "obstruction. Fix it mechanically -- gains measured against it "
+                "describe the binding, not the joint.")
+        print(f"  spread {absolute:.3f} Nm absolute (limit {ABS_SPREAD_LIMIT_NM} Nm) "
+              f"-- {spread:.2f}x as a ratio, which is not diagnostic here")
+    elif spread > BREAKAWAY_SPREAD_LIMIT:
         raise RuntimeError(
             f"BINDING: breakaway varies {spread:.1f}x across probe sites "
             f"({low:.3f}-{high:.3f} Nm at the rotor). Uniform friction is the "
             "drive's preload; a large spread is a local obstruction. Fix it "
             "mechanically -- gains measured against it describe the binding, "
             "not the joint.")
-    print(f"  uniform to {spread:.2f}x (limit {BREAKAWAY_SPREAD_LIMIT}x) -- "
-          "consistent with preload rather than an obstruction")
+    else:
+        print(f"  uniform to {spread:.2f}x (limit {BREAKAWAY_SPREAD_LIMIT}x) -- "
+              "consistent with preload rather than an obstruction")
 
     if high > max_breakaway:
         raise RuntimeError(
@@ -438,7 +483,9 @@ async def cmd_check(controller, stream, args) -> dict:
     return {"ratio": ratio, "reduction": reduction, "direction_ok": True,
             "breakaway_nm_rotor": [low, high],
             "breakaway_nm_output": [low * reduction, high * reduction],
-            "breakaway_spread": spread}
+            "breakaway_spread": spread,
+            "breakaway_spread_nm": absolute,
+            "cogging_dominated": low < COGGING_FLOOR_NM_ROTOR}
 
 
 async def _read_offset_table(stream) -> list[float]:
