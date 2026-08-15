@@ -841,6 +841,27 @@ lives only on the machine; the survey therefore prints a `JOINT_DEFS` block to p
 into `config.py`, and startup prints a line whenever the two have drifted apart.  That
 drift is not a fault — the measurement is in force either way — but it must be audible.
 
+### BLOCKED 2026-08-15 — zero cannot be placed where the mark is
+
+Measured on J1 with the ratio set: `d rezero 0` returns **−0.0037537 output rev
+(−1.35°)**, and the achievable positions turn out to lie on a grid one rotor
+revolution apart — 0.0125 output rev, **4.5° at an 80:1 joint**.  With a
+rotor-side encoder and nothing on the output, the controller knows the output
+angle only modulo 1/N of a revolution and will not pretend otherwise.  Zero can
+therefore only be placed to **±2.25°** on J1-J3.
+
+`travel.py` catches this and refuses (`rezero did not take`), so the scheme
+below does not currently run on hardware at all.  The grid is repeatable and
+set by the physical pose, so the *scheme* is sound — what is wrong is the
+assumption that rezero lands on 0.  See Finding 20 for the measurements and for
+what has to change: the residual has to be recorded in the survey, `servopos`
+stamped in the shifted frame, and `position_range` / `matches_servopos` moved
+into that same frame so the software clamp and the firmware window agree.
+
+**Do not run `travel.py survey` or `zero` on a geared joint until that lands.**
+The tuning stages of §4 are unaffected — they measure direction, breakaway and
+gains, none of which depend on where zero is.
+
 ### Zero on every start, and how startup knows
 
 `zero` shows you the mark's description, lets you jog onto it, then rezeros there and
@@ -1004,9 +1025,10 @@ number to use.
    `--max-torque 30` is J1's `design_torque` in joint Nm.
 5. **`ki` by ratio, not by value.**  Carry `ki/kp` — J2 ran 1.17; porting the
    raw `ki` onto a different `kp` is what gave J3 3.8% overshoot.
-6. **Survey** (`travel.py --id 1 survey`), which replaces `config.py`'s ±4.5°
-   placeholder and puts zero on a physical mark.  Then paste the printed
-   `JOINT_DEFS` block back into `config.py`.
+6. **Survey** (`travel.py --id 1 survey`) — **currently blocked**, see §9's
+   note: `d rezero` cannot land on the mark, and `travel.py` refuses rather
+   than silently misplacing the frame.  Steps 1-5 do not depend on zero, so the
+   joint can be tuned first and surveyed once Finding 20 is fixed.
 7. **`write`** — gains only.  The surveyed limits must never reach flash (§9).
 
 #### What to expect that J2 and J3 did not show

@@ -923,6 +923,83 @@ instrument, not just the reading.
 
 ---
 
+## Finding 20 — `d rezero` cannot put zero where you ask on a geared joint
+
+Found 2026-08-15 on J1, staging the frame before tuning. `d rezero 0` was sent and the
+controller came back reading **−0.0037537 output rev (−1.35°)**, not 0.
+
+`travel.py` already checks for this and would have aborted the whole travel-and-zero
+scheme:
+
+```
+rezero did not take — the controller still reads -0.00375 joint rev where it
+should read 0
+```
+
+`AT_MARK_TOLERANCE` is 0.0005 joint rev (0.18°) and the residual is **7.5× that**.
+
+### It is a grid, not a failure
+
+Requesting a spread of values maps them onto a lattice:
+
+| requested | achieved | residual |
+|---|---|---|
+| 0.000 | **−0.0037537** | −1.351° |
+| 0.000 (repeat) | −0.0037537 | identical, 0.00e+00 apart |
+| −0.005 | −0.0037689 | +0.443° |
+| 0.005 | **+0.0087280** | +1.342° |
+| 0.010 | +0.0087280 | −0.458° |
+
+Two achievable values, **0.0124817 output rev apart — one rotor revolution at 80:1
+(0.0125)**. Requests below the midpoint (0.00249) land on the lower one, above it on the
+upper. It is nearest-grid-point selection, and it is perfectly repeatable: the same
+request twice gave bit-identical answers.
+
+The cause is that the mj5208's encoder is absolute within **one rotor turn** and there is
+nothing on the output side. The controller therefore knows the output angle only modulo
+1/N of an output revolution, and the firmware will not let you assert otherwise. It is
+correct behaviour, and it means **zero can only be placed to ±half a rotor turn = ±2.25°
+at an 80:1 joint.**
+
+### The part that saves the scheme
+
+The grid's phase is set by the *physical* rotor angle, so it is a property of the pose,
+not of the session. Park on the mark to §9's claimed 0.006° and the rotor is within 0.48°
+of where it was last time — far inside one rotor turn — so the same grid point is chosen
+and the reported position is identical. The quantization actually **snaps out** the
+operator's placement error rather than adding to it.
+
+So zero is still repeatable. What is wrong is only the assumption that it lands on 0.
+
+### What has to change
+
+The frame the controller ends up in is offset from the mark by up to 2.25°, and everything
+that consumes a surveyed limit has to be in that same frame or none of them are:
+
+- `_apply_zero` must record the achieved residual rather than assert it is zero, and stamp
+  `servopos` shifted by it — otherwise the firmware window sits up to 2.25° off the travel
+  it is supposed to bound, on a joint whose whole declared travel is ±4.5°.
+- The residual belongs in the survey record. Re-zeroing later should assert the **same**
+  grid point is reached, which is a much stronger check than the current one: it proves the
+  mark was found again, not merely that a rezero was accepted.
+- `config.position_range` and `calibration.matches_servopos` have to return and compare
+  the shifted range, or the software clamp and the preflight disagree with the firmware.
+
+### Why nothing caught it
+
+`sim.py` implements `d rezero` exactly — `self.offset = self.raw - value` — so the
+simulated controller lands on whatever it is asked for. Every travel and zero test passes
+against a device with no encoder periodicity, and the assertion that would have failed on
+hardware is the one the simulator makes trivially true. Same shape as Finding 19: the
+instrument agreed with itself.
+
+**Takeaway:** a simulator that models the *interface* faithfully and the *device physics*
+optimistically will validate a scheme the hardware cannot execute. The discrepancies worth
+modelling are the ones where the hardware can refuse — quantization, limits, latency —
+because those are exactly the ones software is written to ignore.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -994,6 +1071,11 @@ instrument, not just the reading.
 | 2026-08-15 | `check` now restores the `servopos` it cleared, unless the probes left the joint outside it |
 | 2026-08-15 | `sim.py` taught open-loop torque against a static friction band, so the probes can be rehearsed off the arm |
 | 2026-08-15 | J1 read back healthy before the session: no fault, 24.00 V, at rest, bare gains and ratio 1.0 still in flash |
+| 2026-08-15 | J1 staged to `rotor_to_output_ratio 0.0125` and `servopos ±0.025` output rev — RAM only |
+| 2026-08-15 | **`d rezero 0` landed 1.35° off zero on J1** — achievable positions form a 1-rotor-turn grid (Finding 20) |
+| 2026-08-15 | Grid confirmed at 0.0124817 output rev spacing, nearest-point selection, bit-repeatable |
+| 2026-08-15 | `travel.py`'s "rezero did not take" check would abort every geared joint; §9's zero scheme needs the residual recorded |
+| 2026-08-15 | `sim.py`'s exact rezero is why no test caught it — the simulator cannot refuse the way the firmware does |
 
 ---
 
