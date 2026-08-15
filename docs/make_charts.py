@@ -30,7 +30,7 @@ sys.path.insert(0, str(SRC))
 
 from config import (                                          # noqa: E402
     JOINT_DEFS,
-    motor_torque_limit,
+    joint_torque_limit,
     CONTROL_RATE_HZ,
     DEFAULT_SLEW_RATE,
     GAMEPAD_DEADZONE,
@@ -276,17 +276,17 @@ def chart_travel():
         svg.text(16, y + 14, jdef["label"], size=11, color=INK_STRONG)
         svg.rect(sx(position_min), y + 3,
                  sx(position_max) - sx(position_min), 16, color, opacity=0.75)
-        svg.text(sx(position_min) - 6, y + 15, f"{position_min:+.2f}",
+        svg.text(sx(position_min) - 6, y + 15, f"{position_min:+.4f}",
                  size=9, anchor="end")
-        svg.text(sx(position_max) + 6, y + 15, f"{position_max:+.2f}", size=9)
+        svg.text(sx(position_max) + 6, y + 15, f"{position_max:+.4f}", size=9)
 
         homing = "homed" if jdef.get("needs_homing") else "rezero"
         svg.text(w - right + 60, y + 15,
                  f"{jdef['design_torque']:g} Nm @ {jdef['gear_ratio']:g}:1 "
-                 f"→ {motor_torque_limit(jdef):.2f} · {homing}",
+                 f"→ {joint_torque_limit(jdef):.2f} · {homing}",
                  size=9, color=INK)
 
-    svg.text(left + plot_w / 2, h - 8, "motor revolutions",
+    svg.text(left + plot_w / 2, h - 8, "joint revolutions",
              size=10, anchor="middle")
     return svg.save("chart-travel.svg")
 

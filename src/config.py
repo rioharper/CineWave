@@ -5,66 +5,107 @@ Everything tunable lives here. Edit JOINT_DEFS to enable or disable joints as
 you bring them online; comment a joint out and it disappears from the control
 loop, the GUI, and the timeline together.
 
-Naming conventions used throughout the system:
-    position_min / position_max   travel in motor revolutions
+EVERY NUMBER IN THIS FILE IS IN JOINT UNITS — after the reduction, at the
+output.  Positions and velocities are joint revolutions and joint rev/s;
+torques are Nm at the joint.  Nothing here is rotor-referenced.
+
+    position_min / position_max   travel in JOINT revolutions
     *_limit                       a ceiling the motion planner must respect
     DEFAULT_*                     fallback when a joint declares no override
+
+That is a change from the original convention, and the reason is that the
+reduction now lives on the controller.  See "Where the reduction lives" below
+before editing anything.
 """
 
-# ─── Motor and Transmission ──────────────────────────────────────────────────
+# ─── Where the reduction lives ───────────────────────────────────────────────
 #
-# Every axis is an mj5208 outrunner on a moteus r4.11.  The transmission is
-# what differs: harmonic drives at J1–J3 (HD-25 II on J1/J2, HD-17 on J3),
-# antagonistic Dyneema capstans at J4/J5, direct drive at J6.
+# `motor_position.rotor_to_output_ratio` is set on each moteus controller to
+# 1/N, so the controller accepts and reports position, velocity, accel AND
+# torque in joint units natively.  This file therefore declares joint units and
+# performs NO reduction in Python.
+#
+# THE TWO MUST NOT BOTH DO IT.  If this file divided by gear_ratio while the
+# controller was also applying the ratio, the reductions would stack and every
+# limit would be wrong by N — silently, because the numbers stay syntactically
+# valid.  On J1 that would turn a +/-1.0 rev limit into +/-80 rev.
+#
+# `gear_ratio` is still declared, but only for three things, none of which
+# scale a command:
+#   1. verifying the controller agrees — see expected_rotor_to_output_ratio()
+#      and control.py's preflight, which refuses to run on a mismatch
+#   2. checking a joint's torque demand is physically reachable by the motor
+#   3. display
+#
+# Commissioning a new joint sets the ratio; see docs/motor-commissioning.md §3.
+# A controller still at ratio 1.0 (an uncommissioned axis) will fail the
+# preflight rather than be driven with joint-unit numbers it will misread.
 
-MOTOR_PEAK_TORQUE = 1.7          # Nm at the rotor — mj5208 datasheet peak
+MOTOR_PEAK_TORQUE = 1.7          # Nm at the ROTOR — mj5208 datasheet peak.
+                                 # The only rotor-referenced number in the file,
+                                 # because it is a property of the motor rather
+                                 # than of any joint.  Always multiply by
+                                 # gear_ratio before comparing against a limit.
 
 # ─── Joint Definitions ───────────────────────────────────────────────────────
 #
 # TORQUE UNITS, because getting this wrong is expensive:
-#   moteus commands torque at the ROTOR, before the reduction.  The thesis
-#   derives design torques at the JOINT, after it.  A 60 Nm shoulder through
-#   80:1 is 0.75 Nm at the motor — so a literal 60.0 here would be 35x the
-#   motor's peak, i.e. no limit at all.  Declare the joint-side design torque
-#   and the ratio; motor_torque_limit() does the division.
+#   design_torque is Nm at the JOINT, which is also what the controller now
+#   wants, so it is passed through unchanged.  What still needs the ratio is
+#   the sanity check in the other direction: a 60 Nm shoulder through 80:1
+#   asks 0.75 Nm of the rotor, and joint_torque_limit() clamps against
+#   MOTOR_PEAK_TORQUE * gear_ratio so a joint cannot request torque the motor
+#   physically cannot make.
+#
+# VELOCITY AND ACCEL are declared explicitly on every joint, deliberately.
+#   They could fall back to DEFAULT_*, but a joint-unit default is only
+#   meaningful for one reduction — 4.0 rev/s is a sane bare-motor speed and a
+#   catastrophic joint speed through 80:1.  Explicit values mean a reader never
+#   has to know N to know how fast an axis moves.
 #
 # Per-joint keys, all optional except label / motor_id / needs_homing:
 #     design_torque           Nm at the JOINT, incl. the 2.0x safety factor
-#     gear_ratio              reduction between motor and joint
-#     position_min/_max       travel in motor rev; asymmetric is fine
-#     velocity_limit          motor rev/s ceiling  (else DEFAULT_VELOCITY_LIMIT)
-#     accel_limit             motor rev/s² ceiling (else DEFAULT_ACCEL_LIMIT)
-#     slew_rate               how fast the commanded target may move
-#                             (else DEFAULT_SLEW_RATE)
-#     hard_stop_to_center     REQUIRED when needs_homing is True
-#     homing_velocity         sign sets the direction of the seek
-#     homing_max_torque       rotor Nm during the seek — see the note on J4
-#     stall_torque_threshold  contact detected above this; keep it well
-#                             below homing_max_torque or it trips on friction
+#     gear_ratio              reduction between motor and joint; declaration
+#                             and verification only, never applied to a command
+#     position_min/_max       travel in JOINT rev; asymmetric is fine
+#     velocity_limit          JOINT rev/s ceiling   (else DEFAULT_VELOCITY_LIMIT)
+#     accel_limit             JOINT rev/s² ceiling  (else DEFAULT_ACCEL_LIMIT)
+#     slew_rate               how fast the commanded target may move, JOINT
+#                             rev/s (else DEFAULT_SLEW_RATE)
+#     hard_stop_to_center     REQUIRED when needs_homing is True; JOINT rev
+#     homing_velocity         JOINT rev/s; sign sets the direction of the seek
+#     homing_max_torque       JOINT Nm during the seek — see the note on J4
+#     stall_torque_threshold  JOINT Nm; contact detected above this; keep it
+#                             well below homing_max_torque or it trips on
+#                             friction.  On a harmonic-drive axis it must also
+#                             sit ABOVE breakaway — J2's HD-25 II breaks away
+#                             at 21-26 Nm at the output, so a threshold under
+#                             that reads drive friction as a hard stop.
 
 JOINT_DEFS = [
     {
         "label": "J1 · Base",
         "motor_id": 1,
         "design_torque": 30.0,    # Nm at the joint (15 Nm static x 2.0)
-        "gear_ratio": 80.0,       # HD-25 II  → 0.375 Nm at the rotor
-        "position_min": -1.0,
-        "position_max": 1.0,
-        "velocity_limit": 20.0,   # motor rev/s → 0.25 output rev/s (90°/s) thru 80:1
-        "accel_limit": 40.0,      # motor rev/s² thru 80:1
+        "gear_ratio": 80.0,       # HD-25 II → asks 0.375 Nm of the rotor
+        "position_min": -0.0125,  # joint rev (±4.5°)
+        "position_max": 0.0125,
+        "velocity_limit": 0.25,   # joint rev/s = 90°/s
+        "accel_limit": 0.5,       # joint rev/s²
+        "slew_rate": 0.05,        # joint rev/s
         "needs_homing": False,
     },
     {
         "label": "J2 · Shoulder",
         "motor_id": 2,
         "design_torque": 60.0,    # Nm at the joint (30 Nm static x 2.0)
-        "gear_ratio": 80.0,       # HD-25 II  → 0.750 Nm at the rotor
+        "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
         "hard_stop_to_center": 0.0,
-        "position_min": -1.5,
-        "position_max": 1.5,
-        "velocity_limit": 2.0,    # slower than default — gravity-loaded joint
-        "accel_limit": 4.0,       # gentler ramp to stay within torque envelope
-        "slew_rate": 1.5,         # rev/s — clamp how fast the target can move
+        "position_min": -0.01875,  # joint rev (±6.75°) — SEE NOTE BELOW
+        "position_max": 0.01875,
+        "velocity_limit": 0.025,  # joint rev/s — slower, gravity-loaded joint
+        "accel_limit": 0.05,      # gentler ramp to stay within torque envelope
+        "slew_rate": 0.01875,     # joint rev/s — clamp how fast the target moves
         "needs_homing": False,
     },
     {
@@ -72,34 +113,60 @@ JOINT_DEFS = [
         "motor_id": 3,
         "design_torque": 25.0,    # Nm at the joint (12 Nm static x 2.0)
         # HD-17 ratio is not recorded in the thesis. 80:1 is assumed, which
-        # errs low on the rotor limit — VERIFY against the drive's label.
-        "gear_ratio": 80.0,       # → 0.3125 Nm at the rotor
-        "hard_stop_to_center": 0.7,
+        # errs low on the rotor demand — VERIFY against the drive's label.
+        # Once the controller ratio is set from this number, a wrong value here
+        # is no longer just a display error: the preflight will match a wrong
+        # ratio to a wrong ratio and pass.
+        "gear_ratio": 80.0,       # → asks 0.3125 Nm of the rotor
+        "hard_stop_to_center": 0.00875,   # joint rev
         "position_min": 0.0,      # travels one way from zero only
-        "position_max": 2.0,
-        "slew_rate": 2.0,         # rev/s — gravity-loaded, don't let slider outrun motor
+        "position_max": 0.025,    # joint rev (9°)
+        "velocity_limit": 0.05,   # joint rev/s
+        "accel_limit": 0.1,       # joint rev/s²
+        "slew_rate": 0.025,       # gravity-loaded, don't let slider outrun motor
         "needs_homing": False,
     },
     {
         "label": "J4 · Yaw",
         "motor_id": 4,
         "design_torque": 4.5,     # Nm at the joint (2.2 Nm static x 2.0)
-        "gear_ratio": 5.0,        # capstan stage → 0.90 Nm at the rotor
-        "position_min": -1.3,
-        "position_max": 1.3,
+        "gear_ratio": 5.0,        # capstan stage → asks 0.90 Nm of the rotor
+        "position_min": -0.26,    # joint rev (±93.6°)
+        "position_max": 0.26,
+        "velocity_limit": 0.8,    # joint rev/s
+        "accel_limit": 1.6,       # joint rev/s²
+        "slew_rate": 0.8,         # joint rev/s
         # Required whenever needs_homing is True — re-measure after any
         # capstan re-tension:  python3 homing.py --id 4 --measure
-        "hard_stop_to_center": 1.1,
-        "homing_velocity": -0.5,        # sign = direction toward the stop
-        # Rotor Nm. 0.60 x 5:1 = 3.0 Nm at the joint, under the 4.5 Nm design
-        # torque and above the 2.2 Nm static hold. The previous 1.5 drove
-        # 7.5 Nm into a hard stop, well past design. RE-VALIDATE ON HARDWARE:
-        # too low and friction stops the seek before the joint reaches the stop.
-        "homing_max_torque": 0.60,
-        "stall_torque_threshold": 0.40,  # must stay well below the drive torque
+        "hard_stop_to_center": 0.22,     # joint rev
+        "homing_velocity": -0.1,         # joint rev/s; sign = toward the stop
+        # 3.0 Nm at the joint, under the 4.5 Nm design torque and above the
+        # 2.2 Nm static hold. It asks 0.60 Nm of the rotor, well inside the
+        # motor's 1.7 Nm peak. RE-VALIDATE ON HARDWARE: too low and friction
+        # stops the seek before the joint reaches the stop.
+        "homing_max_torque": 3.0,        # joint Nm
+        "stall_torque_threshold": 2.0,   # joint Nm — must stay below the drive torque
         "needs_homing": True,
     },
 ]
+
+# ─── A note on J1/J2/J3 travel ───────────────────────────────────────────────
+#
+# The harmonic-drive joints carry very small position limits: ±4.5° on J1,
+# ±6.75° on J2, 9° one-way on J3.  These are the faithful joint-unit conversion
+# of the motor-referenced limits this file used to declare (±1.0, ±1.5 and
+# 0..2.0 motor rev through 80:1), so behaviour is unchanged by the conversion.
+#
+# They do NOT look like real mechanical travel for a camera arm, and they have
+# never been checked against the machine.  Treat them as conservative
+# commissioning limits, not as the joint's range, and measure the real travel
+# before widening them.  Widening is the dangerous direction: these numbers are
+# the only thing standing between a bad keyframe and a hard stop.
+#
+# The controllers additionally carry their own `servopos.position_min/max`,
+# which is a separate, lower-level guard.  J2's is currently a bench value of
+# ±0.25 joint rev for a bare output flange — far wider than the ±0.01875 here,
+# so this file is the binding limit today.  Both need narrowing to real travel.
 
 # ─── Staged Joints ───────────────────────────────────────────────────────────
 #
@@ -120,12 +187,15 @@ STAGED_JOINT_DEFS = [
         "motor_id": 5,
         "design_torque": 4.5,
         "gear_ratio": 5.0,
-        "position_min": -0.875,
-        "position_max": 0.875,
-        "hard_stop_to_center": -1.15,   # measure before enabling
-        "homing_velocity": 0.5,
-        "homing_max_torque": 0.60,
-        "stall_torque_threshold": 0.40,
+        "position_min": -0.175,          # joint rev (±63°)
+        "position_max": 0.175,
+        "velocity_limit": 0.8,           # joint rev/s
+        "accel_limit": 1.6,              # joint rev/s²
+        "slew_rate": 0.8,                # joint rev/s
+        "hard_stop_to_center": -0.23,    # joint rev — measure before enabling
+        "homing_velocity": 0.1,          # joint rev/s
+        "homing_max_torque": 3.0,        # joint Nm
+        "stall_torque_threshold": 2.0,   # joint Nm
         "needs_homing": True,
     },
     {
@@ -133,11 +203,16 @@ STAGED_JOINT_DEFS = [
         "motor_id": 6,
         # Direct drive: the rotor limit IS the joint limit, and 1.6 Nm is
         # 94% of the mj5208 peak. There is no torque headroom here at all.
+        # It is also the one joint where joint and rotor units coincide, so
+        # nothing here changed in the conversion.
         "design_torque": 1.6,
         "gear_ratio": 1.0,
-        "hard_stop_to_center": 0.5,
-        "position_min": -3.0,
+        "hard_stop_to_center": 0.5,      # joint rev
+        "position_min": -3.0,            # joint rev
         "position_max": 3.0,
+        "velocity_limit": 4.0,           # joint rev/s
+        "accel_limit": 8.0,              # joint rev/s²
+        "slew_rate": 4.0,                # joint rev/s
         "needs_homing": False,
     },
 ]
@@ -174,17 +249,20 @@ MANUAL_HOME_DEPENDENTS = (4, 5)
 CONTROL_RATE_HZ = 50
 
 # Fallbacks for joints that declare no per-joint override in JOINT_DEFS.
-# The torque default is deliberately timid: a joint that forgot to declare
-# design_torque should feel underpowered, not command the motor's full peak.
-DEFAULT_MOTOR_TORQUE = 0.3       # Nm at the rotor
-DEFAULT_VELOCITY_LIMIT = 4.0     # motor rev/s
-DEFAULT_ACCEL_LIMIT = 8.0        # motor rev/s²
+#
+# Every joint above declares its own, and these are deliberately far more timid
+# than any of them.  A joint-unit default cannot be right for every reduction —
+# the same number is a reasonable direct-drive speed and a violent 80:1 joint
+# speed — so the fallback's job is to be obviously too slow rather than
+# plausibly wrong.  A joint that forgot to declare should crawl, not run.
+DEFAULT_JOINT_TORQUE = 0.3       # Nm at the joint
+DEFAULT_VELOCITY_LIMIT = 0.05    # joint rev/s
+DEFAULT_ACCEL_LIMIT = 0.1        # joint rev/s²
 
-# Maximum target change per second (rev/s).  The slider can jump instantly,
-# but the control loop clamps how fast the *commanded* target moves so the
-# moteus trajectory planner never sees a step it can't physically track.
-# Heavy / gravity-loaded joints should override this downward.
-DEFAULT_SLEW_RATE = 4.0
+# Maximum target change per second (joint rev/s).  The slider can jump
+# instantly, but the control loop clamps how fast the *commanded* target moves
+# so the moteus trajectory planner never sees a step it can't physically track.
+DEFAULT_SLEW_RATE = 0.05
 
 # Applied when a joint sets neither position_min nor position_max — wide
 # enough not to interfere, finite so a bad keyframe cannot command infinity.
@@ -192,7 +270,7 @@ DEFAULT_POSITION_LIMIT = 999.0
 
 
 def position_range(jdef: dict) -> tuple[float, float]:
-    """(min, max) commandable position in motor rev for a JOINT_DEFS entry.
+    """(min, max) commandable position in JOINT rev for a JOINT_DEFS entry.
 
     The single reader of position_min/position_max, so nothing else has to
     remember that the range may be asymmetric (J3 travels one way from zero).
@@ -206,31 +284,87 @@ def joint_def(motor_id: int) -> dict:
     return next((j for j in JOINT_DEFS if j["motor_id"] == motor_id), {})
 
 
-def motor_torque_limit(jdef: dict) -> float:
-    """Rotor-side torque ceiling in Nm, ready to hand to moteus.
+def joint_torque_limit(jdef: dict) -> float:
+    """Torque ceiling in Nm at the JOINT, ready to hand to moteus.
 
-    Converts the joint-side design_torque through gear_ratio and clamps to the
-    motor's own peak. The clamp is not decoration: J6 is direct drive, so its
-    1.6 Nm joint requirement lands at 94% of the mj5208's 1.7 Nm peak with no
-    reduction to help.
+    No reduction is applied — the controller is already in joint units.  What
+    the ratio is still needed for is the clamp: the motor can only make
+    MOTOR_PEAK_TORQUE at the rotor, which is MOTOR_PEAK_TORQUE * gear_ratio at
+    the joint, and a design_torque above that is a number the machine cannot
+    produce.  J6 is direct drive, so its 1.6 Nm requirement sits at 94% of the
+    mj5208's 1.7 Nm peak with no reduction to help.
+
+    Note this ceiling must also clear the transmission's breakaway torque or
+    the joint will not move at all: J2's HD-25 II needs 21-26 Nm at the output
+    before anything happens (docs/motor-commissioning.md §4b).
     """
     design_torque = jdef.get("design_torque")
     if design_torque is None:
-        return DEFAULT_MOTOR_TORQUE
+        return DEFAULT_JOINT_TORQUE
     ratio = jdef.get("gear_ratio", 1.0)
-    return min(design_torque / ratio, MOTOR_PEAK_TORQUE)
+    return min(design_torque, MOTOR_PEAK_TORQUE * ratio)
+
+
+def rotor_torque_demand(jdef: dict) -> float:
+    """What joint_torque_limit() asks of the rotor, in Nm.
+
+    Diagnostic and display only — nothing commands this.  It is the number to
+    compare against MOTOR_PEAK_TORQUE when asking whether a joint's torque
+    budget is physically reachable.
+    """
+    return joint_torque_limit(jdef) / jdef.get("gear_ratio", 1.0)
+
+
+def expected_rotor_to_output_ratio(jdef: dict) -> float:
+    """The `motor_position.rotor_to_output_ratio` this joint's controller must
+    be carrying for the joint-unit numbers in this file to mean anything.
+
+    A controller that disagrees is either uncommissioned (still 1.0) or set for
+    a different reduction, and driving it with joint units would be wrong by a
+    factor of N.  control.py checks this before the first command.
+    """
+    return 1.0 / jdef.get("gear_ratio", 1.0)
+
+
+def ratio_mismatch(jdef: dict, actual_ratio: float,
+                   tolerance: float = 1e-6) -> str | None:
+    """None if `actual_ratio` matches this joint, else a message saying how bad.
+
+    Split out from the controller I/O so it can be unit-tested without
+    hardware, and so the simulator can run the same check.
+    """
+    expected = expected_rotor_to_output_ratio(jdef)
+    if abs(actual_ratio - expected) <= tolerance:
+        return None
+    if actual_ratio == 0:
+        return f"{jdef['label']}: controller reports ratio 0"
+    # How far off the resulting motion would be, said the way a person reads
+    # it. factor is actual/intended, so factor < 1 means the joint under-moves.
+    factor = expected / actual_ratio
+    scale = (f"{1 / factor:g}x too small" if factor < 1
+             else f"{factor:g}x too large")
+    uncommissioned = (" The controller is still at the firmware default, i.e."
+                      " the axis has not been commissioned."
+                      if actual_ratio == 1.0 else "")
+    return (f"{jdef['label']}: controller has rotor_to_output_ratio "
+            f"{actual_ratio:g}, config expects {expected:g} "
+            f"(gear_ratio {jdef.get('gear_ratio', 1.0):g}). Every position, "
+            f"velocity and torque command would be {scale}.{uncommissioned} "
+            f"Commission the axis (docs/motor-commissioning.md §3) or fix "
+            f"gear_ratio.")
 
 
 # ─── Gamepad Scaling ─────────────────────────────────────────────────────────
 
-# Velocity at full stick deflection (rev/s), before the speed multiplier.
+# Velocity at full stick deflection (JOINT rev/s), before the speed multiplier.
+# These are integrated into the target position, so they share its units.
 GAMEPAD_MAX_VELOCITY = {
-    1: 8.0,   # J1 base — moderate, swings the whole arm
-    2: 0.8,   # J2 shoulder — slower, heavy joint
-    3: 1.0,   # J3 elbow
-    4: 1.5,   # J4 yaw
-    5: 1.5,   # J5 pitch
-    6: 2.0,   # J6 roll — fastest, lightest joint
+    1: 0.1,     # J1 base — moderate, swings the whole arm
+    2: 0.01,    # J2 shoulder — slower, heavy joint
+    3: 0.0125,  # J3 elbow
+    4: 0.3,     # J4 yaw
+    5: 0.3,     # J5 pitch
+    6: 2.0,     # J6 roll — fastest, lightest joint
 }
 
 GAMEPAD_DEADZONE = 0.12

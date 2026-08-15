@@ -36,9 +36,10 @@ from typing import Optional
 
 from config import (
     DEFAULT_ACCEL_LIMIT,
+    DEFAULT_JOINT_TORQUE,
     DEFAULT_VELOCITY_LIMIT,
-    MOTOR_PEAK_TORQUE,
     joint_def,
+    joint_torque_limit,
     position_range,
 )
 from motion import clamp
@@ -50,7 +51,14 @@ from motion import clamp
 # move plausibly and so the thresholds the software actually keys on — stall
 # detection, torque saturation, fault re-sync — get exercised.
 
-SIM_HARD_STOP_DISTANCE = 0.6   # rev from the startup pose to the virtual stop.
+# These are all ROTOR-referenced, and _JointSim converts each one into the
+# joint frame in __init__ using that joint's gear_ratio.  Keeping them at the
+# rotor is what makes them comparable across axes — the same physical motor
+# and the same physical friction, whatever is bolted to the output.  Note the
+# conversions are not all the same power of N: torques scale by N, distances
+# and speeds by 1/N, and inertia by N^2, because it is reflected through the
+# reduction twice (torque up, acceleration down).
+SIM_HARD_STOP_DISTANCE = 0.6   # rotor rev from the startup pose to the stop.
                                # Only sets how far the homing seek travels; the
                                # stop still lands at −hard_stop_to_center in
                                # post-homing coordinates, same as the real one.
@@ -148,7 +156,22 @@ class SimJoint:
         self._fault_until = 0.0
         self._last_time = time.monotonic()
 
-        self.gravity = SIM_GRAVITY_LOAD.get(motor_id, 0.0)
+        # Everything the model works in is JOINT units, matching what a
+        # commissioned controller reports, so convert the rotor-referenced
+        # constants once here rather than at every use.
+        ratio = jdef.get("gear_ratio", 1.0) if jdef else 1.0
+        self._ratio = 1.0 / ratio                 # what conf_get reports as
+                                                  # rotor_to_output_ratio
+        self.inertia = SIM_INERTIA * ratio ** 2   # reflected: N for torque, N again
+                                                  # for the accel it answers to
+        self.friction = SIM_FRICTION * ratio
+        self.gravity = SIM_GRAVITY_LOAD.get(motor_id, 0.0) * ratio
+        self.droop_rate = SIM_DROOP_RATE / ratio
+        # Fallback ceiling when a caller passes maximum_torque=None. The joint's
+        # own budget, not the motor's peak — through 80:1 those differ by 80x.
+        self.torque_ceiling = (joint_torque_limit(jdef) if jdef
+                               else DEFAULT_JOINT_TORQUE)
+
         # Where an unpowered joint stops sagging. Its own configured travel is
         # the honest bound — past that the real arm is on its end stop anyway.
         self.floor = position_range(jdef)[0] if jdef else None
@@ -159,7 +182,8 @@ class SimJoint:
         self.stop_direction = 0.0
         if jdef.get("needs_homing"):
             self.stop_direction = _sign(jdef.get("homing_velocity", -0.5)) or -1.0
-            self.hard_stop = self.stop_direction * SIM_HARD_STOP_DISTANCE
+            self.hard_stop = (self.stop_direction
+                              * SIM_HARD_STOP_DISTANCE / ratio)
 
     # ── Reported state ───────────────────────────────────────────────────
 
@@ -198,7 +222,7 @@ class SimJoint:
         which is how homing.py seeks the hard stop."""
         dt = self._advance()
         max_torque = (maximum_torque if maximum_torque is not None
-                      else MOTOR_PEAK_TORQUE)
+                      else self.torque_ceiling)
 
         if self._faulted():
             self._coast(dt)
@@ -212,8 +236,8 @@ class SimJoint:
         # Whatever torque is not spent holding the load is available to
         # accelerate with, so a joint asked for more than its budget simply
         # moves slower rather than tracking perfectly.
-        load = self.gravity + SIM_FRICTION * _sign(self.velocity)
-        a_max = min(a_limit, max(0.0, max_torque - abs(load)) / SIM_INERTIA)
+        load = self.gravity + self.friction * _sign(self.velocity)
+        a_max = min(a_limit, max(0.0, max_torque - abs(load)) / self.inertia)
 
         if position is None or math.isnan(position):
             desired_v = clamp(velocity or 0.0, -v_limit, v_limit)
@@ -229,7 +253,7 @@ class SimJoint:
         accel = clamp((desired_v - self.velocity) / dt, -a_max, a_max)
         self.velocity += accel * dt
         self.raw += self.velocity * dt
-        self.torque = clamp(SIM_INERTIA * accel + load, -max_torque, max_torque)
+        self.torque = clamp(self.inertia * accel + load, -max_torque, max_torque)
 
         self._apply_hard_stop(desired_v, max_torque)
 
@@ -245,10 +269,16 @@ class SimJoint:
         self._advance()
 
     def console(self, text: str):
-        """Handle the diagnostic-console commands control.py and homing.py send."""
+        """Handle the diagnostic-console commands control.py and homing.py send.
+
+        Returns a response string for the reads, or None for the writes, which
+        is what lets Stream.command() mimic the firmware's asymmetry: `conf set`
+        and the `d` commands answer `OK`, `conf get` answers a bare value with
+        no `OK` at all (docs/motor-commissioning.md §6).
+        """
         parts = text.strip().split()
         if not parts:
-            return
+            return None
         if parts[:2] == ["d", "rezero"]:
             value = float(parts[2]) if len(parts) > 2 else 0.0
             # "the position I am at now reads as `value`"
@@ -258,6 +288,28 @@ class SimJoint:
             self.stop()
         elif parts[:2] == ["conf", "set"] and len(parts) >= 4:
             self.conf[parts[2]] = parts[3]
+        elif parts[:2] == ["conf", "get"] and len(parts) >= 3:
+            return self.conf_get(parts[2])
+        return None
+
+    def conf_get(self, key: str) -> str:
+        """Read back firmware config, defaulting to a COMMISSIONED controller.
+
+        The simulator stands in for hardware that has been through
+        docs/motor-commissioning.md, so `rotor_to_output_ratio` reports 1/N
+        rather than the firmware default of 1.0. Without that, control.py's
+        gear-ratio preflight would correctly refuse to run against the sim —
+        which is the right answer for an uncommissioned axis and the wrong one
+        for a simulated arm that is meant to be ready.
+
+        Override it through the normal `conf set` path to exercise the
+        preflight's failure branch.
+        """
+        if key in self.conf:
+            return self.conf[key]
+        if key == "motor_position.rotor_to_output_ratio":
+            return f"{self._ratio:.6f}"
+        return "0"
 
     # ── Internals ────────────────────────────────────────────────────────
 
@@ -267,7 +319,7 @@ class SimJoint:
         self.torque = 0.0
         if not self.gravity:
             return
-        self.raw -= SIM_DROOP_RATE * _sign(self.gravity) * dt
+        self.raw -= self.droop_rate * _sign(self.gravity) * dt
         if self.floor is not None and self.position < self.floor:
             self.raw = self.floor + self.offset
         self._clamp_to_stop()
@@ -386,8 +438,11 @@ class Stream:
     async def command(self, data, **kwargs):
         text = (data.decode() if isinstance(data, (bytes, bytearray))
                 else str(data))
-        self._joint.console(text)
-        return b"OK"
+        response = self._joint.console(text)
+        # `conf get` returns the bare value; everything else returns OK. Callers
+        # pass allow_any_response=True for the former precisely because the real
+        # firmware never terminates it with OK.
+        return b"OK" if response is None else response.encode()
 
     async def write_message(self, data, **kwargs):
         return await self.command(data, **kwargs)

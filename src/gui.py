@@ -28,7 +28,7 @@ import widgets as w
 from config import (
     JOINT_DEFS,
     MANUAL_HOME_MOTOR_ID,
-    motor_torque_limit,
+    joint_torque_limit,
     position_range,
 )
 from keyframes import EaseType, record_keyframe_from_state
@@ -326,7 +326,7 @@ class CineWaveGUI:
         self.joint_states[motor_id] = state_label
 
         readouts: dict[str, tk.Label] = {}
-        tk.Label(top, text="rev", font=t.ui(t.SIZE_XS), bg=t.BG_CARD,
+        tk.Label(top, text="joint rev", font=t.ui(t.SIZE_XS), bg=t.BG_CARD,
                  fg=t.TEXT_DIM).pack(side="right", pady=(3, 0))
         readouts["pos"] = tk.Label(top, text="+0.000",
                                    font=t.mono(t.SIZE_MD, "bold"),
@@ -354,7 +354,7 @@ class CineWaveGUI:
         meter.pack(side="left", padx=(t.PAD_XS, 0), pady=(5, 0))
         self.torque_meters[motor_id] = meter
 
-        tk.Label(stats, text=f"{position_min:+.2f} … {position_max:+.2f}",
+        tk.Label(stats, text=f"{position_min:+.4f} … {position_max:+.4f}",
                  font=t.mono(t.SIZE_XS), bg=t.BG_CARD,
                  fg=t.TEXT_DIM).pack(side="right", pady=(2, 0))
 
@@ -702,7 +702,7 @@ class CineWaveGUI:
         for jdef in JOINT_DEFS:
             motor_id = jdef["motor_id"]
             self.kf_pos_vars[motor_id].set(
-                f"{kf.positions.get(motor_id, 0.0):.3f}")
+                f"{kf.positions.get(motor_id, 0.0):.5f}")
 
     def _reselect_after_sort(self, new_t: float):
         """Keyframes re-sort on any time edit — follow the moved one by time."""
@@ -746,7 +746,7 @@ class CineWaveGUI:
         if jdef is not None:
             position_min, position_max = position_range(jdef)
             val = max(position_min, min(position_max, val))
-            self.kf_pos_vars[motor_id].set(f"{val:.3f}")
+            self.kf_pos_vars[motor_id].set(f"{val:.5f}")
         self.state.keyframes.update_keyframe_position(idx, motor_id, val)
 
     # ── Timeline Canvas Drawing ──────────────────────────────────────────
@@ -1107,7 +1107,7 @@ class CineWaveGUI:
         snapshot = self.state.get_joint_snapshot()
         for motor_id, slider in self.sliders.items():
             joint = snapshot.get(motor_id)
-            if joint is not None and abs(slider.get() - joint.target_rev) > 1e-3:
+            if joint is not None and abs(slider.get() - joint.target_rev) > 1e-5:
                 slider.set(joint.target_rev)
 
     def _zero_all(self):
@@ -1194,16 +1194,16 @@ class CineWaveGUI:
             if joint is None or labels is None:
                 continue
 
-            labels["pos"].configure(text=f"{joint.actual_rev:+.3f}")
-            labels["vel"].configure(text=f"{joint.actual_vel:+.3f}")
-            labels["torque"].configure(text=f"{joint.actual_torque:+.3f}")
+            labels["pos"].configure(text=f"{joint.actual_rev:+.5f}")
+            labels["vel"].configure(text=f"{joint.actual_vel:+.5f}")
+            labels["torque"].configure(text=f"{joint.actual_torque:+.2f}")
             labels["target"].configure(
-                text=f"{joint.target_rev:+.3f}",
+                text=f"{joint.target_rev:+.5f}",
                 fg=t.DANGER if is_playing
                 else (t.VIOLET if mode == InputMode.GAMEPAD else t.TEXT_MUTED))
 
             self.sliders[motor_id].set_actual(joint.actual_rev)
-            limit = motor_torque_limit(jdef)
+            limit = joint_torque_limit(jdef)
             self.torque_meters[motor_id].set(
                 abs(joint.actual_torque) / limit if limit > 0 else 0.0)
 

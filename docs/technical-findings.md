@@ -158,13 +158,35 @@ identical physical travel, different number:
 ±0.0125  rev  when ratio = 0.0125  (geared)
 ```
 
-**Live hazard:** `src/config.py` currently declares `gear_ratio: 80.0` and performs the
-reduction *in Python*, with limits in motor revolutions. If the controller-side ratio is
-enabled without converting that file, the two stack — J1's `±1.0` limit silently becomes
-**±80 motor revolutions**.
+**Live hazard:** `src/config.py` declared `gear_ratio: 80.0` and performed the reduction
+*in Python*, with limits in motor revolutions. With the controller-side ratio enabled the
+two stack — J1's `±1.0` limit silently becomes **±80 motor revolutions**.
 
 **Takeaway:** changing units changes the meaning of every number downstream. The
 dangerous ones are those that stay syntactically valid.
+
+**Resolved 2026-08-15 — and the conversion contained a second copy of itself.**
+`config.py` is now joint units throughout with no Python-side reduction, and
+`control.py` refuses to energize anything until every controller's
+`rotor_to_output_ratio` matches `1/gear_ratio`. The ordering is enforced instead of
+remembered.
+
+The part worth keeping is what the conversion nearly did. Four of the six joints declared
+no `velocity_limit` or `accel_limit` and inherited `DEFAULT_VELOCITY_LIMIT = 4.0` motor
+rev/s. Reinterpreting the file as joint units would have left that literal untouched and
+silently turned J3 into a joint that moves **80x faster** — same constant, same syntax,
+same passing tests, eighty times the speed. The bug this finding is about was hiding a
+second instance of itself inside its own fix.
+
+Every joint now declares its limits explicitly, the `DEFAULT_*` fallbacks were made
+deliberately too slow to hurt anything, and a test asserts no joint inherits one. The
+sim's tuning constants needed the same treatment and are converted per joint — torques by
+N, distances and speeds by 1/N, and inertia by **N²**, because it reflects through the
+reduction twice.
+
+**Second takeaway:** when converting units, the values that break are not the ones you
+edit. They are the ones you do not — defaults, literals in tests, and anything that reads
+"4.0" in both systems.
 
 ---
 
@@ -640,9 +662,15 @@ ordering that makes the next one boring.
   **±6.75° of shoulder travel**, which is not a plausible mechanical limit. Either they
   are placeholders or they are already joint units and the comment saying "motor
   revolutions" is wrong.
-- **`config.py` unit conflict** (Finding 4) is **no longer hypothetical** — J2 now has the
-  controller-side ratio enabled while `config.py` still does the reduction in Python. The
-  two stack today. Resolve before J2 is driven from `control.py`.
+- ~~**`config.py` unit conflict**~~ **Closed 2026-08-15.** Converted to joint units with
+  a startup preflight that refuses to drive a joint whose controller disagrees. See
+  Finding 4. What remains is a consequence rather than the conflict: **J1 is still at
+  `rotor_to_output_ratio` 1.0** because its drive is off, so it will now fail the
+  preflight by name until it is commissioned — which is the intended behaviour, not a
+  regression.
+- **`homing.py` keeps its own preset table** for standalone runs, and it disagrees with
+  `config.py` on J4's `hard_stop_to_center` (0.16 vs 0.22 joint rev). Pre-existing, and
+  the file says to keep the two in step; converting units did not reconcile them.
 - **J2's `servopos` is a bench window** (±0.25 output rev) chosen for a bare flange with
   unrestricted travel. Must be narrowed before the arm goes on.
 - **One unexplained outlier.** A single −0.010 rev step on J2 returned 11.42′ against a

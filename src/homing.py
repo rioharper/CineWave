@@ -16,7 +16,7 @@ Usage standalone:
     python3 homing.py --id 5 --offset 1.2
     python3 homing.py --id 5 --measure
 
-Joint travel is described as position_min/position_max in motor revolutions,
+Joint travel is described as position_min/position_max in JOINT revolutions,
 the same vocabulary JOINT_DEFS in config.py uses, so an asymmetric joint keeps
 its asymmetry when homing stamps the limits into firmware.
 """
@@ -45,32 +45,37 @@ class JointHomingConfig:
 
     # ── Required ──
     motor_id: int                           # moteus CAN ID
-    hard_stop_to_center: float              # motor revs from hard stop to output zero
+    hard_stop_to_center: float              # JOINT revs from hard stop to output zero
 
     # ── Identity ──
     label: str = ""                         # human-readable name (auto-filled if blank)
 
     # ── Homing motion ──
-    homing_velocity: float = -0.5           # rev/s — sign sets direction toward stop
-    homing_max_torque: float = 0.15         # Nm — keep low to protect mechanism
-    stall_torque_threshold: float = 0.10    # Nm — "contact" if torque exceeds this
-    stall_velocity_threshold: float = 0.05  # rev/s — "not moving" if |vel| < this
+    # All JOINT units, matching config.py and a commissioned controller. On a
+    # geared axis the torque numbers must also clear the transmission's
+    # breakaway or the seek reads drive friction as a hard stop before it has
+    # gone anywhere (docs/motor-commissioning.md §4b).
+    homing_velocity: float = -0.5           # joint rev/s — sign sets direction
+    homing_max_torque: float = 0.15         # joint Nm — keep low to protect mechanism
+    stall_torque_threshold: float = 0.10    # joint Nm — "contact" above this
+    stall_velocity_threshold: float = 0.05  # joint rev/s — "not moving" below this
     stall_confirm_time: float = 0.25        # seconds of sustained stall to confirm
     homing_timeout: float = 15.0            # seconds — abort if exceeded
 
     # ── Centering motion ──
-    centering_velocity_limit: float = 2.0   # rev/s — max speed while moving to center
-    centering_accel_limit: float = 4.0      # rev/s² — max accel while centering
-    centering_max_torque: float = 0.8       # Nm — torque budget for centering move
-    centering_tolerance: float = 0.02       # rev — "arrived" if |error| < this
-    centering_settle_velocity: float = 0.05 # rev/s — "settled" if |vel| < this
+    centering_velocity_limit: float = 2.0   # joint rev/s — max speed to center
+    centering_accel_limit: float = 4.0      # joint rev/s² — max accel while centering
+    centering_max_torque: float = 0.8       # joint Nm — budget for centering move
+    centering_tolerance: float = 0.02       # joint rev — "arrived" below this
+    centering_settle_velocity: float = 0.05 # joint rev/s — "settled" below this
 
     # ── Post-homing limits ──
-    # Motor revs relative to the new center. Either may be None for "no limit"
+    # JOINT revs relative to the new center. Either may be None for "no limit"
     # on that side. Same units and vocabulary as JOINT_DEFS in config.py.
     position_min: Optional[float] = None
     position_max: Optional[float] = None
-    gear_ratio: float = 1.0                 # display only (output deg = motor rev / ratio * 360)
+    gear_ratio: float = 1.0                 # display only; travel is already at
+                                            # the joint, so deg = joint rev * 360
 
     # ── Loop rate ──
     loop_period: float = 0.02              # seconds (50 Hz default)
@@ -91,28 +96,30 @@ class JointHomingConfig:
 HOMING_PRESETS: dict[str, JointHomingConfig] = {
     "J4": JointHomingConfig(
         motor_id=4,
-        hard_stop_to_center=0.8,
+        hard_stop_to_center=0.16,       # joint rev
         label="J4 Wrist Yaw",
-        homing_velocity=-0.5,
-        homing_max_torque=0.60,
-        stall_torque_threshold=0.40,
-        position_min=-0.875,
-        position_max=0.875,
+        homing_velocity=-0.1,           # joint rev/s
+        homing_max_torque=3.0,          # joint Nm (0.60 at the rotor thru 5:1)
+        stall_torque_threshold=2.0,     # joint Nm
+        position_min=-0.175,            # joint rev
+        position_max=0.175,
         gear_ratio=5.0,
     ),
     "J5": JointHomingConfig(
         motor_id=5,
-        hard_stop_to_center=-1.0,
+        hard_stop_to_center=-0.2,       # joint rev
         label="J5 Wrist Pitch",
-        homing_velocity=0.5,
-        homing_max_torque=0.60,
-        stall_torque_threshold=0.40,
-        position_min=-0.875,
-        position_max=0.875,
+        homing_velocity=0.1,
+        homing_max_torque=3.0,
+        stall_torque_threshold=2.0,
+        position_min=-0.175,
+        position_max=0.175,
         gear_ratio=5.0,
     ),
     "J6": JointHomingConfig(
         motor_id=6,
+        # Direct drive, so joint and rotor units coincide and these are
+        # unchanged by the joint-unit conversion.
         hard_stop_to_center=0.8,        # TODO: measure with --measure
         label="J6 Wrist Roll",
         homing_velocity=-0.5,
@@ -120,7 +127,7 @@ HOMING_PRESETS: dict[str, JointHomingConfig] = {
         stall_torque_threshold=0.40,
         position_min=-0.875,
         position_max=0.875,
-        gear_ratio=5.0,
+        gear_ratio=1.0,
     ),
 }
 
@@ -382,11 +389,10 @@ async def home_joint(
             log(f"Homing complete in {total_time:.1f}s")
             log(f"  Center: {final_pos:.4f} rev")
             log(f"  Travel: {_format_limit(config.position_min)} … "
-                f"{_format_limit(config.position_max)} motor rev")
-            if config.gear_ratio != 1.0:
-                span = (config.position_max or config.hard_stop_to_center) - \
-                       (config.position_min or -config.hard_stop_to_center)
-                log(f"  Output span: {span / config.gear_ratio * 360:.1f}°")
+                f"{_format_limit(config.position_max)} joint rev")
+            span = (config.position_max or config.hard_stop_to_center) - \
+                   (config.position_min or -config.hard_stop_to_center)
+            log(f"  Output span: {span * 360:.1f}°")
 
             try:
                 console.close()
@@ -444,7 +450,7 @@ async def measure_offset(motor_id: int, transport=None):
 
     result = await controller.query()
     pos = result.values.get(moteus.Register.POSITION, 0)
-    print(f"\n  hard_stop_to_center = {pos:.4f}  # motor revolutions")
+    print(f"\n  hard_stop_to_center = {pos:.4f}  # joint revolutions")
     print(f"\nPaste this value into your JointHomingConfig.")
 
     return pos

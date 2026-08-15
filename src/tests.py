@@ -23,9 +23,12 @@ from config import (
     GAMEPAD_MAX_VELOCITY,
     GAMEPAD_BUMPER_VELOCITY_FRAC,
     MOTOR_PEAK_TORQUE,
+    expected_rotor_to_output_ratio,
     joint_def,
-    motor_torque_limit,
+    joint_torque_limit,
     position_range,
+    ratio_mismatch,
+    rotor_torque_demand,
 )
 from motion import clamp, slew_toward
 from gamepad import get_gamepad_velocity, normalize_stick, JOINT_AXIS
@@ -167,14 +170,28 @@ def test_joint_config():
         label = jdef["label"]
         assert position_min < position_max, label
 
-        # Torque is commanded at the rotor, so the limit must be a value the
-        # motor can actually produce. A joint-side number here would silently
-        # exceed the peak and stop limiting anything at all.
-        rotor_torque = motor_torque_limit(jdef)
-        assert 0 < rotor_torque <= MOTOR_PEAK_TORQUE, f"{label}: {rotor_torque}"
+        # Torque is commanded at the JOINT — the reduction lives on the
+        # controller, so config.py applies none. What still has to hold is that
+        # the motor can physically make it: divide back down and it must fit
+        # under the rotor's peak.
+        joint_torque = joint_torque_limit(jdef)
+        assert joint_torque > 0, f"{label}: {joint_torque}"
+        assert rotor_torque_demand(jdef) <= MOTOR_PEAK_TORQUE + 1e-9, (
+            f"{label}: asks {rotor_torque_demand(jdef):.2f} Nm of the rotor, "
+            f"motor peaks at {MOTOR_PEAK_TORQUE}")
         assert jdef["design_torque"] / jdef["gear_ratio"] <= MOTOR_PEAK_TORQUE, (
             f"{label}: needs {jdef['design_torque'] / jdef['gear_ratio']:.2f} Nm "
             f"at the rotor, motor peaks at {MOTOR_PEAK_TORQUE}")
+
+        # Every unit-bearing limit is declared explicitly rather than left to
+        # DEFAULT_*. A joint-unit default is only right for one reduction, so a
+        # joint that silently inherits one is the units bug this conversion
+        # exists to remove — 4.0 rev/s is fine direct-drive and violent at 80:1.
+        for key in ("velocity_limit", "accel_limit", "slew_rate"):
+            assert key in jdef, (
+                f"{label}: must declare {key} explicitly in joint units; "
+                f"inheriting DEFAULT_* hides a factor of "
+                f"{jdef.get('gear_ratio', 1.0):g}")
 
         # Homing needs an offset, a stall threshold it can reach, and a drive
         # torque that will not overload the joint through its reduction
@@ -183,11 +200,38 @@ def test_joint_config():
             stall = jdef.get("stall_torque_threshold", 0.10)
             drive = jdef.get("homing_max_torque", 0.15)
             assert stall < drive, f"{label}: stall {stall} >= drive {drive}"
-            assert drive <= MOTOR_PEAK_TORQUE, f"{label}: drive {drive}"
-            at_joint = drive * jdef["gear_ratio"]
-            assert at_joint <= jdef["design_torque"], (
-                f"{label}: homing drives {at_joint:.1f} Nm into the hard stop, "
+            # Both are joint Nm now, so these compare directly against the
+            # joint's design torque and only the motor check needs the ratio.
+            assert drive <= jdef["design_torque"], (
+                f"{label}: homing drives {drive:.1f} Nm into the hard stop, "
                 f"past the {jdef['design_torque']} Nm design torque")
+            assert drive / jdef["gear_ratio"] <= MOTOR_PEAK_TORQUE, (
+                f"{label}: homing asks {drive / jdef['gear_ratio']:.2f} Nm of "
+                f"the rotor, motor peaks at {MOTOR_PEAK_TORQUE}")
+
+
+def test_gear_ratio_preflight():
+    """config.py declares joint units, which is only correct if each controller
+    carries the matching rotor_to_output_ratio. ratio_mismatch() is what
+    control.py uses to refuse to run otherwise."""
+    for jdef in JOINT_DEFS:
+        expected = expected_rotor_to_output_ratio(jdef)
+        assert expected == 1.0 / jdef["gear_ratio"]
+        # A controller set correctly passes.
+        assert ratio_mismatch(jdef, expected) is None, jdef["label"]
+        # An uncommissioned controller still at 1.0 must be caught on every
+        # geared joint — this is the case that would be wrong by a factor of N.
+        if jdef["gear_ratio"] != 1.0:
+            problem = ratio_mismatch(jdef, 1.0)
+            assert problem, jdef["label"]
+            # Says how wrong in the direction a person reads, and names the
+            # cause: at the firmware default the axis is simply uncommissioned.
+            assert f"{jdef['gear_ratio']:g}x too small" in problem, problem
+            assert "not been commissioned" in problem, problem
+        # So must a ratio set for the wrong reduction.
+        assert ratio_mismatch(jdef, expected * 2) is not None, jdef["label"]
+        # Float noise must not trip it.
+        assert ratio_mismatch(jdef, expected * (1 + 1e-12)) is None, jdef["label"]
 
     # Motor IDs are unique, and joint_def() finds each one
     ids = [j["motor_id"] for j in JOINT_DEFS]

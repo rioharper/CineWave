@@ -40,8 +40,9 @@ from config import (
     DEFAULT_ACCEL_LIMIT,
     DEFAULT_SLEW_RATE,
     joint_def,
-    motor_torque_limit,
+    joint_torque_limit,
     position_range,
+    ratio_mismatch,
 )
 from gamepad import get_gamepad_velocity
 from homing import home_joint, JointHomingConfig, HomingError
@@ -58,7 +59,47 @@ FAULT_MESSAGE_HOLD = 3.0    # seconds
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
 def _max_torque(motor_id: int) -> float:
-    return motor_torque_limit(joint_def(motor_id))
+    return joint_torque_limit(joint_def(motor_id))
+
+
+async def _verify_gear_ratios(transport) -> None:
+    """Refuse to drive anything until every controller agrees with config.py.
+
+    config.py declares joint units and applies no reduction, which is only
+    correct if each controller is carrying `rotor_to_output_ratio = 1/N` for
+    that joint's N.  A controller still at 1.0 — an uncommissioned axis, or one
+    that lost its config to a power cycle before `conf write` — would read
+    every position, velocity and torque command as rotor-referenced and be
+    wrong by a factor of N.
+
+    That failure is silent in the worst possible way: the numbers stay
+    syntactically valid, the joint just moves N times too far.  Cheap to check
+    once at startup, so check it.
+    """
+    problems = []
+    for jdef in JOINT_DEFS:
+        label = jdef["label"]
+        try:
+            console = moteus.Stream(moteus.Controller(
+                id=jdef["motor_id"], transport=transport))
+            # `conf get` returns a bare value with no trailing OK, so the normal
+            # command() wait never returns — see motor-commissioning.md §6.
+            raw = await asyncio.wait_for(console.command(
+                b"conf get motor_position.rotor_to_output_ratio\n",
+                allow_any_response=True), 2.0)
+            actual = float(raw.decode().strip())
+        except Exception as exc:
+            problems.append(f"{label}: could not read rotor_to_output_ratio "
+                            f"({type(exc).__name__}: {exc})")
+            continue
+        problem = ratio_mismatch(jdef, actual)
+        if problem:
+            problems.append(problem)
+
+    if problems:
+        raise RuntimeError(
+            "gear-ratio preflight failed — refusing to command any joint:\n  "
+            + "\n  ".join(problems))
 
 
 def _build_homing_config(jdef: dict) -> JointHomingConfig:
@@ -104,6 +145,17 @@ async def control_loop(state: SharedState):
 
     transport = None
     controllers: dict[int, moteus.Controller] = {}
+
+    # ── Preflight: the controllers must agree with config.py's units ─────
+    # Before anything is energized, because the whole point is to catch a
+    # factor-of-N error while it is still only a number.
+    try:
+        state.set_status("Verifying gear ratios...")
+        await _verify_gear_ratios(transport)
+    except RuntimeError as exc:
+        print(f"[CTRL] {exc}")
+        state.set_status("Gear-ratio preflight failed — see console")
+        return
 
     # ── Phase 0: Hold the manual-home joint and wait for confirmation ────
 
@@ -392,7 +444,7 @@ async def control_loop(state: SharedState):
                     velocity=0.0,
                     velocity_limit=jdef.get("velocity_limit", DEFAULT_VELOCITY_LIMIT),
                     accel_limit=jdef.get("accel_limit", DEFAULT_ACCEL_LIMIT),
-                    maximum_torque=motor_torque_limit(jdef),
+                    maximum_torque=joint_torque_limit(jdef),
                     query=True,
                 )
                 motor_mode = result.values.get(moteus.Register.MODE, 0)

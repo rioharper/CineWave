@@ -177,10 +177,35 @@ For J1 (N=80) that is **6400x** — the default `kp=4` becomes ~`25600`.  For J4
 (N=5) it is 25x.  For J6 (N=1) gains carry over unchanged.  Leaving stock gains after
 setting the ratio makes the joint far too soft to hold position.
 
-`src/config.py` currently declares `gear_ratio` and does this reduction **in Python**,
-with limits in *motor* revolutions.  If the ratio is moved onto the controller, that
-file must be converted to joint units or the two will stack (J1's `position_min/max` of
-±1.0 would become ±80 motor rev).
+### Resolved 2026-08-15 — config.py is in joint units, and startup enforces it
+
+`src/config.py` used to declare `gear_ratio` and do this reduction **in Python**, with
+limits in *motor* revolutions, which would have stacked with the controller-side ratio.
+It now declares **joint units throughout and applies no reduction**.  `gear_ratio`
+remains, but only to verify the controller, to check a joint's torque demand is
+reachable, and for display — it never scales a command.
+
+`control.py` runs a **gear-ratio preflight** before energizing anything: it reads
+`motor_position.rotor_to_output_ratio` from every configured joint and refuses to run if
+any disagrees with `1/gear_ratio`.  An uncommissioned axis still at the firmware default
+of 1.0 is caught by name:
+
+```
+J2 · Shoulder: controller has rotor_to_output_ratio 1, config expects 0.0125
+(gear_ratio 80). Every position, velocity and torque command would be 80x too
+small. The controller is still at the firmware default, i.e. the axis has not
+been commissioned.
+```
+
+So the ordering constraint is now enforced rather than remembered: **commission the axis
+first, or the software will not drive it.**
+
+The conversion has one trap worth knowing if you add a joint.  Four of the six joints
+used to inherit `DEFAULT_VELOCITY_LIMIT` / `DEFAULT_ACCEL_LIMIT`, and a joint-unit
+default is only meaningful for one reduction — 4.0 rev/s is a sane bare-motor speed and
+a violent 80:1 joint speed.  Every joint now declares its own explicitly, the defaults
+were made deliberately too slow to be dangerous, and `tests.py` asserts no joint
+inherits one.
 
 ---
 
