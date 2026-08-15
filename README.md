@@ -163,9 +163,9 @@ fail.
 | Stage | Capability |
 |---|---|
 | **Home** | Hard-stop seek under a torque limit, then an offset move to establish output zero. J3 has no hard stop, so it asks you to place it by hand and confirm. |
-| **Drive** | Sliders for absolute position, or an Xbox Elite controller where stick deflection is velocity and position integrates over time. Switch modes mid-move; both displays stay live. |
+| **Drive** | Sliders for absolute position, or an Xbox Elite controller where stick deflection is velocity and position integrates over time. Switch modes mid-move; both displays stay live. Each slider marks the measured position alongside the commanded one, so slew limiting and stalls are visible as a gap. |
 | **Record** | Capture the current pose as a keyframe, from the GUI or the pad's Y button. |
-| **Edit** | Drag keyframes along a timeline, retime them numerically, set per-keyframe easing from seven curves, nudge individual joint positions. |
+| **Edit** | Drag keyframes along a timeline that plots each joint's interpolated path, so easing is read off the curve shape. Retime numerically, set per-keyframe easing from seven curves, nudge individual joint positions. Scroll to pan, ctrl-scroll to zoom. |
 | **Play** | Wall-clock playback with interpolation and easing, optionally looping. |
 | **Save** | Timelines round-trip to JSON. |
 | **Not fall over** | E-Stop, fault recovery, per-joint slew limiting, and a firmware watchdog. See [Safety behaviour](#safety-behaviour). |
@@ -203,9 +203,59 @@ IK is the next real piece of work in a CineWave v2.
 | `motion.py` | Pure motion math (`clamp`, `slew_toward`). No hardware imports, which is the whole point — see below. |
 | `gamepad.py` | evdev polling thread and the stick→joint mapping. |
 | `gui.py` | Tkinter panel: sliders, live telemetry at 25 Hz, keyframe timeline. |
+| `theme.py` | Design tokens for the panel — palette, type scale, spacing. No widgets. |
+| `widgets.py` | Canvas-drawn button, slider, meter and axis bar the panel is built from. |
 | `homing.py` | Hard-stop homing state machine. Also a standalone CLI. |
 | `stream.py` | Standalone camera pipeline. Not part of the arm control stack. |
+| `sim.py` | Fake `moteus` module — simulated joints, so the whole stack runs with no CAN bus. |
+| `demo.py` | The ten-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. |
 | `tests.py` | Self-check for the hardware-free logic. |
+| `tests_sim.py` | Integration self-check: the real control loop against `sim.py`. |
+
+### Dry-running it
+
+Before anything is allowed to move, the entire stack runs against a simulator:
+
+```bash
+python3 main.py --sim     # the real GUI, control loop and gamepad — nothing moves
+python3 main.py --sim --no-demo        # ... starting from an empty timeline
+python3 main.py --sim --joints config  # ... with only the joints the arm commands
+python3 tests_sim.py      # the same thing headless, with assertions (~70 s)
+python3 tests.py          # the hardware-free unit checks (instant)
+```
+
+`sim.py` installs itself as the `moteus` package before `control.py` imports it,
+so not a line of the control stack knows the difference. It integrates position
+and velocity under the commanded torque, velocity and accel limits, puts a
+virtual hard stop where `hard_stop_to_center` says one is (so homing genuinely
+seeks, stalls, confirms and centers), honours `d rezero`, and lets the loaded
+joints sag when the motor stops — which is what gives the E-Stop and fault
+re-sync something real to re-sync against. The GUI wears a **SIMULATION** badge
+in sim mode, because a fabricated telemetry readout that looks live is the one
+mistake worth engineering against.
+
+`--sim` brings up the whole six-axis arm, not just the four joints `JOINT_DEFS`
+currently commands: the wrist joints live in `STAGED_JOINT_DEFS`, and
+`config.enable_staged_joints()` merges them in for the simulator and the test
+suites only. Nothing reaches a motor that way, and the panel is sized against
+the arm as it will be rather than as it is wired today. `--joints config` opts
+back out, which is what to dry-run before touching hardware. Moving a staged
+joint into `JOINT_DEFS` for real means measuring its hard stop first —
+`python3 homing.py --id 5 --measure` — because a guessed `hard_stop_to_center`
+drives the wrist into its own stop and calls that center.
+
+`--sim` also loads the ten-second move in `demo.py` onto the timeline and plays
+it on Loop as soon as the arm reports Ready, so the panel demonstrates itself
+instead of opening on an empty inset: eight keyframes across all six tracks,
+one of every easing curve so their shapes can be compared side by side, and the
+playhead sweeping a move the simulated joints are actually tracking. The move
+is derived from `JOINT_DEFS` at load time — comment a joint in or out and the
+demo follows — and sized against each joint's travel, velocity limit and accel
+limit, so nothing in it commands a pose or a speed the arm would refuse. The
+startup handshake is not skipped: click **Confirm J3** first, same as always.
+
+It does not model link kinematics, self-collision, CAN timing or thermal
+limits. Passing means the software is sane, not that the arm is safe to move.
 
 ### Safety behaviour
 

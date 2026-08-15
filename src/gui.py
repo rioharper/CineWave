@@ -4,6 +4,15 @@ timeline with easing, and transport controls.
 
 Runs on the main thread. It never touches moteus directly — every read and
 write goes through SharedState, which the control thread polls at 50 Hz.
+
+Layout is three bands: a header carrying the identity and the four global
+actions, a body split into a joint column and a timeline column, and a status
+bar. The split is the point — telemetry and the timeline are watched at the
+same time while blocking a shot, and stacking them meant scrolling between two
+things you need to see together.
+
+Look and feel lives in theme.py (tokens) and widgets.py (canvas-drawn
+controls). Nothing in this file should contain a raw hex color or font name.
 """
 
 from __future__ import annotations
@@ -13,62 +22,80 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Optional
 
-from config import JOINT_DEFS, MANUAL_HOME_MOTOR_ID, position_range
+import demo
+import theme as t
+import widgets as w
+from config import (
+    JOINT_DEFS,
+    MANUAL_HOME_MOTOR_ID,
+    motor_torque_limit,
+    position_range,
+)
 from keyframes import EaseType, record_keyframe_from_state
 from models import InputMode, SharedState
+from sim import is_active as sim_active
 
 
 class CineWaveGUI:
-    BG = "#0d1117"
-    BG_CARD = "#161b22"
-    BG_TIMELINE = "#0d1117"
-    FG = "#c9d1d9"
-    FG_DIM = "#484f58"
-    ACCENT = "#58a6ff"
-    RED = "#f85149"
-    GREEN = "#3fb950"
-    ORANGE = "#d29922"
-    PURPLE = "#bc8cff"
-    YELLOW = "#e3b341"
-    CYAN = "#39d2c0"
 
-    # Per-joint track colors for the timeline
-    TRACK_COLORS = {
-        1: "#58a6ff", 2: "#3fb950", 3: "#bc8cff",
-        4: "#e3b341", 5: "#39d2c0", 6: "#f85149",
-    }
+    # ── Timeline geometry ────────────────────────────────────────────────
+    TL_GUTTER = 58          # left column holding the track labels
+    TL_RULER_H = 24         # time ruler across the top
+    TL_TRACK_MIN_H = 34     # tracks share the panel height evenly, never less
+    TL_TRACK_PAD = 9        # headroom above/below a track's curve
+    TL_CURVE_STEP = 4       # px between motion-curve samples
+    TL_DOT_R = 5            # keyframe marker half-diagonal
+    TL_ZOOM_DEFAULT = 80    # pixels per second
+    TL_ZOOM_MIN = 12
+    TL_ZOOM_MAX = 400
 
-    FONT = ("Consolas", 11)
-    FONT_SM = ("Consolas", 9)
-    FONT_LG = ("Consolas", 14, "bold")
-    FONT_TITLE = ("Consolas", 18, "bold")
-    FONT_XS = ("Consolas", 8)
+    RAIL_LANE = 8           # px reserved beside the joint cards for the rail
 
-    # Timeline geometry
-    TL_TRACK_H = 28        # height per joint track
-    TL_HEADER_H = 24       # header row with time labels
-    TL_PAD_LEFT = 72       # space for joint labels
-    TL_PAD_RIGHT = 16
-    TL_DOT_R = 6           # keyframe dot radius
-    TL_PIXELS_PER_SEC = 80  # zoom level
+    POLL_MS = 40
 
-    def __init__(self, state: SharedState):
+    def __init__(self, state: SharedState, demo_move: bool = False):
         self.state = state
-        self.root = tk.Tk()
-        self.root.title("CineWave Control")
-        self.root.configure(bg=self.BG)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.minsize(900, 740)
+        self.simulated = sim_active()
 
-        self.sliders: dict[int, tk.Scale] = {}
+        # Load the canned move onto the timeline and play it once the control
+        # loop reports Ready, so the panel demonstrates itself instead of
+        # opening on an empty inset. See demo.py; main.py decides when to ask.
+        self._demo_pending = demo_move
+
+        self.root = tk.Tk()
+        self.root.title("CineWave Control — SIMULATION"
+                        if self.simulated else "CineWave Control")
+        self.root.configure(bg=t.BG_APP)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.minsize(1060, 680)
+        self.root.geometry("1320x820")
+
+        # Must precede every widget: the token module resolves its font
+        # families by asking a live interpreter what is installed.
+        t.init(self.root)
+
+        # Joint column: the cards ride on a canvas so six of them can scroll
+        self.joint_canvas: Optional[tk.Canvas] = None
+        self._joint_window: Optional[int] = None
+        self._joint_content_h: float = 0.0
+
+        # Joint widgets, keyed by motor id
+        self.sliders: dict[int, w.Slider] = {}
         self.readouts: dict[int, dict[str, tk.Label]] = {}
+        self.joint_dots: dict[int, w.Dot] = {}
+        self.joint_states: dict[int, tk.Label] = {}
+        self.torque_meters: dict[int, w.Meter] = {}
+
+        # Header / status widgets
+        self.status_dot: Optional[w.Dot] = None
         self.status_label: Optional[tk.Label] = None
-        self.estop_btn: Optional[tk.Button] = None
-        self.mode_btn: Optional[tk.Button] = None
-        self.manual_home_btn: Optional[tk.Button] = None
+        self.estop_btn: Optional[w.Button] = None
+        self.mode_btn: Optional[w.Button] = None
+        self.manual_home_btn: Optional[w.Button] = None
+        self.gamepad_dot: Optional[w.Dot] = None
         self.gamepad_indicator: Optional[tk.Label] = None
         self.speed_label: Optional[tk.Label] = None
-        self.axis_bars: dict[str, tk.Canvas] = {}
+        self.axis_bars: dict[str, w.AxisBar] = {}
 
         # Timeline state
         self.tl_canvas: Optional[tk.Canvas] = None
@@ -76,205 +103,311 @@ class CineWaveGUI:
         self.tl_drag_kf: Optional[int] = None
         self.tl_drag_start_x: float = 0
         self.tl_drag_start_time: float = 0
-        self.tl_scroll_offset: float = 0.0  # horizontal scroll in seconds
+        self.tl_scroll_offset: float = 0.0   # horizontal pan, in seconds
+        self.tl_zoom: float = self.TL_ZOOM_DEFAULT
+        self._tl_track_h: float = self.TL_TRACK_MIN_H   # set by each redraw
+        self._tl_signature: tuple = ()                  # redraw-skip key
+        self._curve_key: tuple = ()                     # motion-curve cache
+        self._curve_points: dict[int, list[float]] = {}
 
         # Keyframe editor widgets
         self.kf_time_var = tk.StringVar(value="")
-        self.kf_ease_var = tk.StringVar(value=EaseType.EASE_IN_OUT.value)
         self.kf_pos_vars: dict[int, tk.StringVar] = {}
-        self.kf_editor_frame: Optional[tk.Frame] = None
+        self.kf_ease: Optional[w.Dropdown] = None
+        self.kf_fields: Optional[tk.Frame] = None
+        self._kf_fields_shown = False
+        self.kf_hint: Optional[tk.Label] = None
+        self.kf_count_label: Optional[tk.Label] = None
 
-        self.play_btn: Optional[tk.Button] = None
-        self.loop_var = tk.BooleanVar(value=False)
+        self.play_btn: Optional[w.Button] = None
+        self.loop_btn: Optional[w.ToggleButton] = None
 
         self._build_ui()
+        if self._demo_pending:
+            self._load_demo_move()
         self._poll_state()
 
     # ── UI Construction ──────────────────────────────────────────────────
 
     def _build_ui(self):
         root = self.root
+        root.grid_rowconfigure(1, weight=1)
+        root.grid_columnconfigure(0, weight=1)
 
-        # ── Header ──
-        header = tk.Frame(root, bg=self.BG)
-        header.pack(fill="x", padx=20, pady=(16, 4))
+        self._build_header().grid(row=0, column=0, sticky="ew")
 
-        tk.Label(
-            header, text="CineWave", font=self.FONT_TITLE,
-            bg=self.BG, fg=self.ACCENT,
-        ).pack(side="left")
-        tk.Label(
-            header, text="  Arm Control", font=("Consolas", 14),
-            bg=self.BG, fg=self.FG_DIM,
-        ).pack(side="left", pady=(4, 0))
+        body = tk.Frame(root, bg=t.BG_APP)
+        body.grid(row=1, column=0, sticky="nsew")
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=0, minsize=470)
+        body.grid_columnconfigure(1, weight=1)
 
-        btn_frame = tk.Frame(header, bg=self.BG)
-        btn_frame.pack(side="right")
+        self._build_joint_panel(body).grid(row=0, column=0, sticky="nsew")
+        self._build_timeline_panel(body).grid(row=0, column=1, sticky="nsew")
 
-        self.estop_btn = tk.Button(
-            btn_frame, text="E-STOP", font=("Consolas", 12, "bold"),
-            bg=self.RED, fg="#ffffff", activebackground="#da3633",
-            relief="flat", padx=16, pady=4, command=self._toggle_estop,
-        )
-        self.estop_btn.pack(side="right", padx=(8, 0))
+        self._build_status_bar().grid(row=2, column=0, sticky="ew")
+        self._bind_keys()
 
-        self.mode_btn = tk.Button(
-            btn_frame, text="Mode: SLIDERS", font=self.FONT,
-            bg=self.BG_CARD, fg=self.ACCENT, activebackground="#21262d",
-            relief="flat", padx=12, pady=4, command=self._toggle_mode,
-        )
-        self.mode_btn.pack(side="right", padx=(8, 0))
+    # ── Header ───────────────────────────────────────────────────────────
 
-        tk.Button(
-            btn_frame, text="Zero All", font=self.FONT,
-            bg=self.BG_CARD, fg=self.FG, activebackground="#21262d",
-            relief="flat", padx=12, pady=4, command=self._zero_all,
-        ).pack(side="right")
+    def _build_header(self) -> tk.Frame:
+        wrap = tk.Frame(self.root, bg=t.BG_PANEL)
+        bar = tk.Frame(wrap, bg=t.BG_PANEL)
+        bar.pack(fill="x", padx=t.PAD_LG, pady=t.PAD_MD)
+        w.hairline(wrap).pack(fill="x", side="bottom")
+
+        tk.Label(bar, text="CineWave", font=t.ui(t.SIZE_TITLE, "bold"),
+                 bg=t.BG_PANEL, fg=t.TEXT).pack(side="left")
+        tk.Label(bar, text="Arm Control", font=t.ui(t.SIZE_MD),
+                 bg=t.BG_PANEL, fg=t.TEXT_DIM).pack(side="left",
+                                                    padx=(t.PAD_MD, 0), pady=(6, 0))
+
+        # Loud on purpose: every readout below is fabricated in sim mode, and
+        # mistaking one for a live arm is exactly the mistake worth preventing.
+        if self.simulated:
+            badge = tk.Frame(bar, bg=t.tint(t.VIOLET, t.BG_PANEL, 0.3))
+            badge.pack(side="left", padx=(t.PAD_MD, 0), pady=(5, 0))
+            tk.Label(badge, text="SIMULATION", font=t.ui(t.SIZE_XS, "bold"),
+                     bg=t.tint(t.VIOLET, t.BG_PANEL, 0.3), fg=t.VIOLET,
+                     padx=t.PAD_SM, pady=3).pack()
+
+        # Right-hand actions, packed right-to-left so E-Stop owns the corner.
+        self.estop_btn = w.Button(
+            bar, "E-STOP", self._toggle_estop, variant="danger",
+            font=t.ui(t.SIZE_MD, "bold"), height=t.BUTTON_H_LG,
+            pad=t.PAD_LG, surface=t.BG_PANEL)
+        self.estop_btn.pack(side="right")
+
+        self.mode_btn = w.Button(
+            bar, "Mode: SLIDERS", self._toggle_mode, height=t.BUTTON_H_LG,
+            surface=t.BG_PANEL, accent=t.ACCENT)
+        self.mode_btn.pack(side="right", padx=(0, t.PAD_SM))
+
+        w.Button(bar, "Zero All", self._zero_all, height=t.BUTTON_H_LG,
+                 surface=t.BG_PANEL).pack(side="right", padx=(0, t.PAD_SM))
 
         # Startup handshake: the control loop parks here until J3 is placed
         # by hand and confirmed, because J3 has no hard stop to home against.
-        self.manual_home_btn = tk.Button(
-            btn_frame, text=f"Confirm J{MANUAL_HOME_MOTOR_ID}", font=self.FONT,
-            bg=self.ORANGE, fg="#000000", activebackground="#b8860b",
-            relief="flat", padx=12, pady=4, command=self._confirm_manual_home,
-        )
-        self.manual_home_btn.pack(side="right", padx=(0, 8))
+        self.manual_home_btn = w.Button(
+            bar, f"Confirm J{MANUAL_HOME_MOTOR_ID}", self._confirm_manual_home,
+            variant="warn", height=t.BUTTON_H_LG, surface=t.BG_PANEL)
+        self.manual_home_btn.pack(side="right", padx=(0, t.PAD_SM))
 
-        # ── Status bar ──
-        status_frame = tk.Frame(root, bg=self.BG)
-        status_frame.pack(fill="x", padx=24, pady=(4, 2))
-        self.status_label = tk.Label(
-            status_frame, text="Initializing...", font=self.FONT_SM,
-            bg=self.BG, fg=self.ORANGE, anchor="w",
-        )
-        self.status_label.pack(side="left")
+        return wrap
 
-        # ── Gamepad info bar ──
-        gamepad_frame = tk.Frame(root, bg=self.BG)
-        gamepad_frame.pack(fill="x", padx=24, pady=(0, 8))
-        self.gamepad_indicator = tk.Label(
-            gamepad_frame, text="Gamepad: searching...", font=self.FONT_SM,
-            bg=self.BG, fg=self.FG_DIM, anchor="w",
-        )
-        self.gamepad_indicator.pack(side="left")
-        self.speed_label = tk.Label(
-            gamepad_frame, text="Speed: 1.0x", font=self.FONT_SM,
-            bg=self.BG, fg=self.FG_DIM, anchor="w",
-        )
-        self.speed_label.pack(side="left", padx=(20, 0))
-        for axis_name in ("LX", "LY", "RX", "RY"):
-            tk.Label(
-                gamepad_frame, text=f" {axis_name}:", font=self.FONT_SM,
-                bg=self.BG, fg=self.FG_DIM,
-            ).pack(side="left", padx=(12, 0))
-            canvas = tk.Canvas(gamepad_frame, width=60, height=12,
-                               bg="#21262d", highlightthickness=0)
-            canvas.pack(side="left", padx=(2, 0))
-            self.axis_bars[axis_name] = canvas
+    # ── Joint panel ──────────────────────────────────────────────────────
 
-        # ── Joint cards ──
-        slider_frame = tk.Frame(root, bg=self.BG)
-        slider_frame.pack(fill="x", padx=20, pady=(0, 4))
+    def _build_joint_panel(self, master) -> tk.Frame:
+        """The joint column, scrolled.
+
+        Six cards do not fit the minimum window height, and a clipped card is
+        the worst outcome available: the readouts it hides are live telemetry,
+        and nothing on screen says they exist. So the cards live on a canvas
+        that scrolls, with a rail down the right edge whenever there is more
+        below. Four joints fill it exactly and it never scrolls at all.
+        """
+        panel = tk.Frame(master, bg=t.BG_APP)
+        w.hairline(panel, horizontal=False).pack(side="right", fill="y")
+
+        outer = tk.Frame(panel, bg=t.BG_APP)
+        outer.pack(fill="both", expand=True, padx=t.PAD_LG, pady=t.PAD_LG)
+
+        self._section_label(outer, "JOINTS",
+                            f"{len(JOINT_DEFS)} active").pack(fill="x",
+                                                              pady=(0, t.PAD_SM))
+
+        self.joint_canvas = tk.Canvas(outer, bg=t.BG_APP, highlightthickness=0,
+                                      bd=0, takefocus=0)
+        self.joint_canvas.pack(fill="both", expand=True)
+
+        inner = tk.Frame(self.joint_canvas, bg=t.BG_APP)
+        self._joint_window = self.joint_canvas.create_window(
+            (0, 0), window=inner, anchor="nw")
 
         for jdef in JOINT_DEFS:
-            motor_id = jdef["motor_id"]
-            position_min, position_max = position_range(jdef)
+            self._build_joint_card(inner, jdef).pack(fill="x", pady=(0, t.PAD_SM))
 
-            card = tk.Frame(slider_frame, bg=self.BG_CARD,
-                            highlightthickness=1, highlightbackground="#21262d")
-            card.pack(fill="x", pady=3)
+        inner.bind("<Configure>", self._on_joint_content_resize)
+        self.joint_canvas.bind("<Configure>", self._on_joint_canvas_resize)
+        # Wheel events go to the widget under the pointer and do not bubble to
+        # its parents, so every card and label needs the binding too — without
+        # this the column only scrolls in the gaps between cards.
+        self._bind_wheel(self.joint_canvas)
+        return panel
 
-            left = tk.Frame(card, bg=self.BG_CARD, width=200)
-            left.pack(side="left", fill="y", padx=(12, 0), pady=6)
-            left.pack_propagate(False)
+    def _bind_wheel(self, widget):
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(sequence, self._joint_scroll)
+        for child in widget.winfo_children():
+            self._bind_wheel(child)
 
-            tk.Label(left, text=jdef["label"], font=self.FONT_LG,
-                     bg=self.BG_CARD, fg=self.ACCENT).pack(anchor="w")
+    def _on_joint_content_resize(self, event):
+        self._joint_content_h = event.height
+        self.joint_canvas.configure(scrollregion=(0, 0, event.width, event.height))
+        # Deferred: during the first layout pass the canvas has not been given
+        # its height yet, and a rail sized against that answer is drawn for a
+        # viewport that is about to change.
+        self.joint_canvas.after(50, self._draw_joint_rail)
 
-            if jdef.get("needs_homing", False):
-                offset = jdef.get("hard_stop_to_center", "unset")
-                tk.Label(left, text=f"offset: {offset} rev", font=self.FONT_SM,
-                         bg=self.BG_CARD, fg=self.FG_DIM).pack(anchor="w")
+    def _on_joint_canvas_resize(self, event):
+        # The cards are packed inside a canvas window, which has no width of
+        # its own — without this they collapse to their requested width and
+        # stop tracking the column. Short of the full width by the rail's lane:
+        # an embedded window sits above every drawn item on a Tk canvas no
+        # matter the stacking order, so a full-width card would bury the rail.
+        self.joint_canvas.itemconfigure(
+            self._joint_window, width=max(1, event.width - self.RAIL_LANE))
+        self._clamp_joint_scroll()
+        self.joint_canvas.after(50, self._draw_joint_rail)
 
-            readouts = {}
-            for key, lbl in [("pos", "Pos"), ("vel", "Vel"),
-                             ("torque", "Trq"), ("target", "Tgt")]:
-                row = tk.Frame(left, bg=self.BG_CARD)
-                row.pack(anchor="w", pady=1)
-                tk.Label(row, text=f"{lbl}:", font=self.FONT_SM,
-                         bg=self.BG_CARD, fg=self.FG_DIM,
-                         width=4, anchor="e").pack(side="left")
-                val_label = tk.Label(row, text="---", font=self.FONT_SM,
-                                     bg=self.BG_CARD, fg=self.FG, anchor="w")
-                val_label.pack(side="left", padx=(4, 0))
-                readouts[key] = val_label
-            self.readouts[motor_id] = readouts
+    def _joint_scroll(self, event):
+        up = getattr(event, "num", 0) == 4 or getattr(event, "delta", 0) > 0
+        self.joint_canvas.yview_scroll(-1 if up else 1, "units")
+        self._clamp_joint_scroll()
+        return "break"
 
-            slider = tk.Scale(
-                card, from_=position_min, to=position_max, orient="horizontal",
-                resolution=0.01, length=380, sliderlength=20,
-                font=self.FONT_SM, bg=self.BG_CARD, fg=self.FG,
-                troughcolor="#21262d", activebackground=self.ACCENT,
-                highlightthickness=0, borderwidth=0, label="motor rev",
-                command=lambda val, m=motor_id: self._on_slider(m, float(val)),
-            )
-            slider.set(max(position_min, min(position_max, 0.0)))
-            slider.pack(side="right", fill="x", expand=True, padx=(8, 12), pady=6)
-            self.sliders[motor_id] = slider
+    def _clamp_joint_scroll(self):
+        """Keep the view inside the content — Tk will happily scroll past it."""
+        canvas = self.joint_canvas
+        overflow = self._joint_content_h - canvas.winfo_height()
+        if overflow <= 0:
+            canvas.yview_moveto(0.0)
+        elif canvas.canvasy(0) > overflow:
+            canvas.yview_moveto(overflow / max(1, self._joint_content_h))
+        self._draw_joint_rail()
 
-        # ── Keyframe Transport & Timeline ────────────────────────────────
+    def _draw_joint_rail(self):
+        """A thumb on the right edge sized to the visible fraction."""
+        canvas = self.joint_canvas
+        canvas.delete("rail")
+        height = canvas.winfo_height()
+        content = self._joint_content_h
+        if content <= height or height < 10:
+            return
 
-        tk.Frame(root, bg="#21262d", height=1).pack(
-            fill="x", padx=20, pady=(6, 0))
+        # Canvas items scroll with the content, so the rail is drawn relative
+        # to the top of the current view rather than to the content's origin.
+        view_top = canvas.canvasy(0)
+        x = canvas.winfo_width() - self.RAIL_LANE / 2
+        visible = height / content
+        top = min(max(view_top / content, 0.0), 1.0 - visible)
+        canvas.create_line(x, view_top + top * height,
+                           x, view_top + (top + visible) * height,
+                           fill=t.BORDER_FOCUS, width=3, capstyle="round",
+                           tags="rail")
 
-        tl_header = tk.Frame(root, bg=self.BG)
-        tl_header.pack(fill="x", padx=20, pady=(8, 2))
+    def _build_joint_card(self, master, jdef: dict) -> tk.Frame:
+        motor_id = jdef["motor_id"]
+        color = t.joint_color(motor_id)
+        position_min, position_max = position_range(jdef)
 
-        tk.Label(tl_header, text="Keyframe Timeline", font=self.FONT_LG,
-                 bg=self.BG, fg=self.YELLOW).pack(side="left")
+        card = tk.Frame(master, bg=t.BG_CARD, highlightthickness=1,
+                        highlightbackground=t.BORDER, highlightcolor=t.BORDER)
+        pad = tk.Frame(card, bg=t.BG_CARD)
+        pad.pack(fill="x", padx=t.PAD_MD, pady=t.PAD_SM + 2)
 
-        transport = tk.Frame(tl_header, bg=self.BG)
-        transport.pack(side="right")
+        # A color bar tying the card to its timeline track.
+        tk.Frame(card, bg=color, width=3).place(x=0, y=0, relheight=1.0)
 
-        tk.Button(transport, text="Load", font=self.FONT_SM,
-                  bg=self.BG_CARD, fg=self.FG, relief="flat", padx=8,
-                  command=self._load_keyframes).pack(side="right", padx=2)
-        tk.Button(transport, text="Save", font=self.FONT_SM,
-                  bg=self.BG_CARD, fg=self.FG, relief="flat", padx=8,
-                  command=self._save_keyframes).pack(side="right", padx=2)
-        tk.Button(transport, text="Clear", font=self.FONT_SM,
-                  bg=self.BG_CARD, fg=self.RED, relief="flat", padx=8,
-                  command=self._clear_keyframes).pack(side="right", padx=2)
-        tk.Button(transport, text="Delete KF", font=self.FONT_SM,
-                  bg=self.BG_CARD, fg=self.ORANGE, relief="flat", padx=8,
-                  command=self._delete_selected_kf).pack(side="right", padx=2)
+        # ── Row 0: name, live state, measured position ──
+        top = tk.Frame(pad, bg=t.BG_CARD)
+        top.pack(fill="x")
 
-        tk.Checkbutton(transport, text="Loop", font=self.FONT_SM,
-                       bg=self.BG, fg=self.FG, selectcolor=self.BG_CARD,
-                       activebackground=self.BG, activeforeground=self.FG,
-                       variable=self.loop_var,
-                       command=self._on_loop_toggle).pack(side="right", padx=6)
+        tk.Label(top, text=jdef["label"], font=t.ui(t.SIZE_MD, "bold"),
+                 bg=t.BG_CARD, fg=color).pack(side="left")
 
-        self.play_btn = tk.Button(
-            transport, text="▶ Play", font=("Consolas", 11, "bold"),
-            bg=self.GREEN, fg="#000000", relief="flat", padx=14,
-            command=self._toggle_playback,
-        )
-        self.play_btn.pack(side="right", padx=(0, 8))
+        dot = w.Dot(top, surface=t.BG_CARD, color=t.TEXT_DIM)
+        dot.pack(side="left", padx=(t.PAD_SM, t.PAD_XS), pady=(3, 0))
+        self.joint_dots[motor_id] = dot
 
-        tk.Button(transport, text="⏺ Record", font=self.FONT,
-                  bg=self.BG_CARD, fg=self.RED, activebackground="#21262d",
-                  relief="flat", padx=10,
-                  command=self._record_keyframe).pack(side="right", padx=2)
+        state_label = tk.Label(top, text="idle", font=t.ui(t.SIZE_XS),
+                               bg=t.BG_CARD, fg=t.TEXT_DIM)
+        state_label.pack(side="left")
+        self.joint_states[motor_id] = state_label
 
-        # ── Timeline canvas ──
-        tl_container = tk.Frame(root, bg=self.BG_TIMELINE)
-        tl_container.pack(fill="both", expand=True, padx=20, pady=(0, 2))
+        readouts: dict[str, tk.Label] = {}
+        tk.Label(top, text="rev", font=t.ui(t.SIZE_XS), bg=t.BG_CARD,
+                 fg=t.TEXT_DIM).pack(side="right", pady=(3, 0))
+        readouts["pos"] = tk.Label(top, text="+0.000",
+                                   font=t.mono(t.SIZE_MD, "bold"),
+                                   bg=t.BG_CARD, fg=t.TEXT)
+        readouts["pos"].pack(side="right", padx=(0, t.PAD_XS))
 
-        tl_h = self.TL_HEADER_H + len(JOINT_DEFS) * self.TL_TRACK_H + 8
-        self.tl_canvas = tk.Canvas(
-            tl_container, bg=self.BG_TIMELINE, highlightthickness=0, height=tl_h,
-        )
+        # ── Row 1: the slider ──
+        slider = w.Slider(
+            pad, minimum=position_min, maximum=position_max, color=color,
+            surface=t.BG_CARD,
+            command=lambda value, m=motor_id: self._on_slider(m, value))
+        slider.set(max(position_min, min(position_max, 0.0)))
+        slider.pack(fill="x", pady=(t.PAD_XS, 0))
+        self.sliders[motor_id] = slider
+
+        # ── Row 2: the numbers the slider cannot show ──
+        stats = tk.Frame(pad, bg=t.BG_CARD)
+        stats.pack(fill="x")
+
+        readouts["target"] = self._stat(stats, "tgt")
+        readouts["vel"] = self._stat(stats, "vel")
+        readouts["torque"] = self._stat(stats, "trq")
+
+        meter = w.Meter(stats, surface=t.BG_CARD)
+        meter.pack(side="left", padx=(t.PAD_XS, 0), pady=(5, 0))
+        self.torque_meters[motor_id] = meter
+
+        tk.Label(stats, text=f"{position_min:+.2f} … {position_max:+.2f}",
+                 font=t.mono(t.SIZE_XS), bg=t.BG_CARD,
+                 fg=t.TEXT_DIM).pack(side="right", pady=(2, 0))
+
+        self.readouts[motor_id] = readouts
+        return card
+
+    def _stat(self, master, label: str) -> tk.Label:
+        """One `label value` pair in a joint card's stat row."""
+        group = tk.Frame(master, bg=t.BG_CARD)
+        group.pack(side="left", padx=(0, t.PAD_MD))
+        tk.Label(group, text=label, font=t.ui(t.SIZE_XS), bg=t.BG_CARD,
+                 fg=t.TEXT_DIM).pack(side="left", padx=(0, t.PAD_XS))
+        value = tk.Label(group, text="+0.000", font=t.mono(t.SIZE_SM),
+                         bg=t.BG_CARD, fg=t.TEXT_MUTED)
+        value.pack(side="left")
+        return value
+
+    # ── Timeline panel ───────────────────────────────────────────────────
+
+    def _build_timeline_panel(self, master) -> tk.Frame:
+        panel = tk.Frame(master, bg=t.BG_APP)
+        inner = tk.Frame(panel, bg=t.BG_APP)
+        inner.pack(fill="both", expand=True, padx=t.PAD_LG, pady=t.PAD_LG)
+        inner.grid_rowconfigure(2, weight=1)
+        inner.grid_columnconfigure(0, weight=1)
+
+        # ── Section header + file actions ──
+        head = self._section_label(inner, "KEYFRAME TIMELINE")
+        head.grid(row=0, column=0, sticky="ew", pady=(0, t.PAD_SM))
+
+        self.kf_count_label = tk.Label(
+            head, text="no keyframes", font=t.ui(t.SIZE_XS), bg=t.BG_APP,
+            fg=t.TEXT_DIM)
+        self.kf_count_label.pack(side="left", padx=(t.PAD_SM, 0))
+
+        for text, command, variant in (("Load", self._load_keyframes, "ghost"),
+                                       ("Save", self._save_keyframes, "ghost"),
+                                       ("Clear", self._clear_keyframes, "ghost")):
+            w.Button(head, text, command, variant=variant, font=t.ui(t.SIZE_SM),
+                     height=22, pad=t.PAD_SM, surface=t.BG_APP,
+                     accent=t.DANGER if text == "Clear" else None
+                     ).pack(side="right", padx=(t.PAD_XS, 0))
+
+        # ── Transport ──
+        self._build_transport(inner).grid(row=1, column=0, sticky="ew",
+                                          pady=(0, t.PAD_SM))
+
+        # ── Canvas ──
+        frame = tk.Frame(inner, bg=t.BG_INSET, highlightthickness=1,
+                         highlightbackground=t.BORDER)
+        frame.grid(row=2, column=0, sticky="nsew")
+        self.tl_canvas = tk.Canvas(frame, bg=t.BG_INSET, highlightthickness=0,
+                                   bd=0, takefocus=0)
         self.tl_canvas.pack(fill="both", expand=True)
 
         self.tl_canvas.bind("<Button-1>", self._tl_click)
@@ -285,75 +418,177 @@ class CineWaveGUI:
         self.tl_canvas.bind("<Button-4>", self._tl_scroll)
         self.tl_canvas.bind("<Button-5>", self._tl_scroll)
 
-        # ── Keyframe Editor (below timeline) ──
-        self.kf_editor_frame = tk.Frame(root, bg=self.BG_CARD)
-        self.kf_editor_frame.pack(fill="x", padx=20, pady=(2, 4))
-        self._build_kf_editor()
+        # ── Inspector ──
+        self._build_kf_editor(inner).grid(row=3, column=0, sticky="ew",
+                                          pady=(t.PAD_SM, 0))
+        return panel
 
-        # ── Legend ──
-        legend = tk.Frame(root, bg=self.BG)
-        legend.pack(fill="x", padx=24, pady=(0, 10))
-        tk.Label(
-            legend,
-            text=("Keyboard: Esc=E-Stop  Space=Zero  Tab=Mode  R=Record KF  P=Play   |   "
-                  "Gamepad: A=Mode  B=E-Stop  X=Zero  Y=Record KF  D-pad=Speed   |   "
-                  "Timeline: Click=Select  Drag=Move  Right-Click=Delete  Scroll=Pan"),
-            font=("Consolas", 8), bg=self.BG, fg=self.FG_DIM,
-        ).pack(anchor="w")
+    def _build_transport(self, master) -> tk.Frame:
+        bar = tk.Frame(master, bg=t.BG_PANEL, highlightthickness=1,
+                       highlightbackground=t.BORDER)
+        inner = tk.Frame(bar, bg=t.BG_PANEL)
+        inner.pack(fill="x", padx=t.PAD_SM, pady=t.PAD_SM)
 
-        # ── Keyboard shortcuts ──
-        root.bind("<Escape>", lambda e: self._toggle_estop())
-        root.bind("<space>", lambda e: self._zero_all())
-        root.bind("<Tab>", lambda e: self._toggle_mode())
-        root.bind("r", lambda e: self._record_keyframe())
-        root.bind("R", lambda e: self._record_keyframe())
-        root.bind("p", lambda e: self._toggle_playback())
-        root.bind("P", lambda e: self._toggle_playback())
+        w.Button(inner, "⏺  Record", self._record_keyframe, surface=t.BG_PANEL,
+                 accent=t.DANGER).pack(side="left")
 
-    def _build_kf_editor(self):
-        """Build the keyframe property editor row."""
-        f = self.kf_editor_frame
-        for w in f.winfo_children():
-            w.destroy()
+        self.play_btn = w.Button(inner, "▶  Play", self._toggle_playback,
+                                 variant="success", surface=t.BG_PANEL)
+        self.play_btn.pack(side="left", padx=(t.PAD_SM, 0))
 
-        tk.Label(f, text="Selected KF:", font=self.FONT_SM,
-                 bg=self.BG_CARD, fg=self.FG_DIM).pack(side="left", padx=(8, 4))
+        self.loop_btn = w.ToggleButton(inner, "⟲  Loop", self._on_loop_toggle,
+                                       surface=t.BG_PANEL)
+        self.loop_btn.pack(side="left", padx=(t.PAD_SM, 0))
 
-        tk.Label(f, text="t=", font=self.FONT_SM,
-                 bg=self.BG_CARD, fg=self.FG_DIM).pack(side="left")
-        time_entry = tk.Entry(f, textvariable=self.kf_time_var, width=6,
-                              font=self.FONT_SM, bg="#21262d", fg=self.FG,
-                              insertbackground=self.FG, relief="flat")
-        time_entry.pack(side="left", padx=(0, 8))
+        w.hairline(inner, horizontal=False).pack(side="left", fill="y",
+                                                 padx=t.PAD_MD, pady=4)
+
+        w.Button(inner, "Delete Keyframe", self._delete_selected_kf,
+                 surface=t.BG_PANEL, accent=t.WARN).pack(side="left")
+
+        w.Button(inner, "＋", self._zoom_in, surface=t.BG_PANEL, width=26,
+                 font=t.ui(t.SIZE_SM)).pack(side="right")
+        w.Button(inner, "－", self._zoom_out, surface=t.BG_PANEL, width=26,
+                 font=t.ui(t.SIZE_SM)).pack(side="right", padx=(0, t.PAD_XS))
+        tk.Label(inner, text="zoom", font=t.ui(t.SIZE_XS), bg=t.BG_PANEL,
+                 fg=t.TEXT_DIM).pack(side="right", padx=(0, t.PAD_SM))
+        return bar
+
+    def _build_kf_editor(self, master) -> tk.Frame:
+        card = tk.Frame(master, bg=t.BG_CARD, highlightthickness=1,
+                        highlightbackground=t.BORDER)
+        f = tk.Frame(card, bg=t.BG_CARD)
+        f.pack(fill="x", padx=t.PAD_MD, pady=t.PAD_SM + 2)
+
+        tk.Label(f, text="KEYFRAME", font=t.ui(t.SIZE_XS, "bold"),
+                 bg=t.BG_CARD, fg=t.TEXT_DIM).pack(side="left",
+                                                   padx=(0, t.PAD_MD))
+
+        # Shown instead of the fields' values when nothing is selected, so an
+        # empty row reads as "nothing picked" rather than "no data".
+        self.kf_hint = tk.Label(f, text="select a keyframe on the timeline",
+                                font=t.ui(t.SIZE_SM), bg=t.BG_CARD,
+                                fg=t.TEXT_DIM)
+        self.kf_hint.pack(side="left")
+
+        self.kf_fields = tk.Frame(f, bg=t.BG_CARD)
+
+        tk.Label(self.kf_fields, text="time", font=t.ui(t.SIZE_XS),
+                 bg=t.BG_CARD, fg=t.TEXT_DIM).pack(side="left",
+                                                   padx=(0, t.PAD_XS))
+        time_entry = w.entry(self.kf_fields, self.kf_time_var, width=6)
+        time_entry.pack(side="left")
         time_entry.bind("<Return>", self._on_kf_time_edit)
+        time_entry.bind("<FocusOut>", self._on_kf_time_edit)
+        tk.Label(self.kf_fields, text="s", font=t.ui(t.SIZE_XS), bg=t.BG_CARD,
+                 fg=t.TEXT_DIM).pack(side="left", padx=(2, t.PAD_MD))
 
-        tk.Label(f, text="Ease:", font=self.FONT_SM,
-                 bg=self.BG_CARD, fg=self.FG_DIM).pack(side="left", padx=(4, 2))
+        tk.Label(self.kf_fields, text="ease", font=t.ui(t.SIZE_XS),
+                 bg=t.BG_CARD, fg=t.TEXT_DIM).pack(side="left",
+                                                   padx=(0, t.PAD_XS))
+        self.kf_ease = w.Dropdown(
+            self.kf_fields, [e.value for e in EaseType],
+            value=EaseType.EASE_IN_OUT.value, command=self._on_kf_ease_change,
+            surface=t.BG_CARD, height=22)
+        self.kf_ease.pack(side="left", padx=(0, t.PAD_MD))
 
-        ease_menu = tk.OptionMenu(
-            f, self.kf_ease_var, *[e.value for e in EaseType],
-            command=self._on_kf_ease_change,
-        )
-        ease_menu.configure(font=self.FONT_XS, bg="#21262d", fg=self.FG,
-                            activebackground="#30363d", highlightthickness=0,
-                            relief="flat")
-        ease_menu["menu"].configure(font=self.FONT_XS, bg="#21262d", fg=self.FG)
-        ease_menu.pack(side="left", padx=(0, 12))
-
-        # Per-joint position entries
         for jdef in JOINT_DEFS:
             motor_id = jdef["motor_id"]
-            color = self.TRACK_COLORS.get(motor_id, self.FG)
-            if motor_id not in self.kf_pos_vars:
-                self.kf_pos_vars[motor_id] = tk.StringVar(value="")
+            self.kf_pos_vars.setdefault(motor_id, tk.StringVar(value=""))
+            tk.Label(self.kf_fields, text=f"J{motor_id}", font=t.ui(t.SIZE_XS),
+                     bg=t.BG_CARD, fg=t.joint_color(motor_id)).pack(
+                         side="left", padx=(0, t.PAD_XS))
+            field = w.entry(self.kf_fields, self.kf_pos_vars[motor_id], width=7)
+            field.pack(side="left", padx=(0, t.PAD_SM))
+            field.bind("<Return>", lambda e, m=motor_id: self._on_kf_pos_edit(m))
+            field.bind("<FocusOut>", lambda e, m=motor_id: self._on_kf_pos_edit(m))
 
-            tk.Label(f, text=f"J{motor_id}:", font=self.FONT_SM,
-                     bg=self.BG_CARD, fg=color).pack(side="left", padx=(4, 0))
-            ent = tk.Entry(f, textvariable=self.kf_pos_vars[motor_id], width=7,
-                           font=self.FONT_SM, bg="#21262d", fg=self.FG,
-                           insertbackground=self.FG, relief="flat")
-            ent.pack(side="left", padx=(0, 6))
-            ent.bind("<Return>", lambda e, m=motor_id: self._on_kf_pos_edit(m))
+        return card
+
+    # ── Status bar ───────────────────────────────────────────────────────
+
+    def _build_status_bar(self) -> tk.Frame:
+        wrap = tk.Frame(self.root, bg=t.BG_PANEL)
+        w.hairline(wrap).pack(fill="x")
+
+        bar = tk.Frame(wrap, bg=t.BG_PANEL)
+        bar.pack(fill="x", padx=t.PAD_LG, pady=t.PAD_SM)
+
+        self.status_dot = w.Dot(bar, surface=t.BG_PANEL, color=t.WARN)
+        self.status_dot.pack(side="left", pady=(2, 0))
+        self.status_label = tk.Label(bar, text="Initializing…",
+                                     font=t.ui(t.SIZE_SM), bg=t.BG_PANEL,
+                                     fg=t.WARN, anchor="w")
+        self.status_label.pack(side="left", padx=(t.PAD_SM, 0))
+
+        # Gamepad block sits at the right, where it is glanceable but never
+        # competes with the status message for the eye.
+        for axis in ("RY", "RX", "LY", "LX"):
+            self.axis_bars[axis] = w.AxisBar(bar, surface=t.BG_PANEL)
+            self.axis_bars[axis].pack(side="right", padx=(t.PAD_XS, t.PAD_SM))
+            tk.Label(bar, text=axis, font=t.mono(t.SIZE_XS), bg=t.BG_PANEL,
+                     fg=t.TEXT_DIM).pack(side="right")
+
+        self.speed_label = tk.Label(bar, text="1.0×", font=t.mono(t.SIZE_SM),
+                                    bg=t.BG_PANEL, fg=t.TEXT_MUTED)
+        self.speed_label.pack(side="right", padx=(0, t.PAD_MD))
+        tk.Label(bar, text="speed", font=t.ui(t.SIZE_XS), bg=t.BG_PANEL,
+                 fg=t.TEXT_DIM).pack(side="right", padx=(t.PAD_LG, t.PAD_XS))
+
+        self.gamepad_indicator = tk.Label(bar, text="searching…",
+                                          font=t.ui(t.SIZE_SM), bg=t.BG_PANEL,
+                                          fg=t.TEXT_DIM)
+        self.gamepad_indicator.pack(side="right")
+        self.gamepad_dot = w.Dot(bar, surface=t.BG_PANEL, color=t.TEXT_DIM)
+        self.gamepad_dot.pack(side="right", padx=(t.PAD_LG, t.PAD_SM),
+                              pady=(2, 0))
+
+        # ── Shortcut strip ──
+        hints = tk.Frame(wrap, bg=t.BG_APP)
+        hints.pack(fill="x")
+        tk.Label(
+            hints,
+            text=("Esc E-Stop   ·   Space Zero   ·   Tab Mode   ·   R Record   "
+                  "·   P Play        Gamepad  A Mode · B E-Stop · X Zero · "
+                  "Y Record · D-pad Speed        Timeline  click select · "
+                  "drag move · right-click delete · scroll pan · ctrl-scroll zoom"),
+            font=t.ui(t.SIZE_XS), bg=t.BG_APP, fg=t.TEXT_DIM,
+        ).pack(anchor="w", padx=t.PAD_LG, pady=(5, 6))
+        return wrap
+
+    # ── Shared chrome ────────────────────────────────────────────────────
+
+    def _section_label(self, master, title: str,
+                       note: Optional[str] = None) -> tk.Frame:
+        row = tk.Frame(master, bg=t.BG_APP)
+        tk.Label(row, text=title, font=t.ui(t.SIZE_XS, "bold"), bg=t.BG_APP,
+                 fg=t.TEXT_MUTED).pack(side="left")
+        if note:
+            tk.Label(row, text=note, font=t.ui(t.SIZE_XS), bg=t.BG_APP,
+                     fg=t.TEXT_DIM).pack(side="left", padx=(t.PAD_SM, 0))
+        return row
+
+    def _bind_keys(self):
+        root = self.root
+        # Escape stays unguarded. Every other shortcut is suppressed while a
+        # text field has focus, or typing "1.5" into a keyframe time box would
+        # also toggle the mode and fire off a Zero All.
+        root.bind("<Escape>", lambda e: self._toggle_estop())
+        for sequence, action in (("<space>", self._zero_all),
+                                 ("<Tab>", self._toggle_mode),
+                                 ("r", self._record_keyframe),
+                                 ("R", self._record_keyframe),
+                                 ("p", self._toggle_playback),
+                                 ("P", self._toggle_playback)):
+            root.bind(sequence, self._shortcut(action))
+
+    def _shortcut(self, action):
+        def handler(_event=None):
+            if isinstance(self.root.focus_get(), tk.Entry):
+                return None
+            action()
+            return "break"
+        return handler
 
     # ── Keyframe Actions ─────────────────────────────────────────────────
 
@@ -368,11 +603,11 @@ class CineWaveGUI:
         if store.is_playing():
             store.stop_playback()
         elif store.count() >= 2:
-            store.looping = self.loop_var.get()
+            store.looping = self.loop_btn.get()
             store.start_playback(from_time=0.0)
 
     def _on_loop_toggle(self):
-        self.state.keyframes.looping = self.loop_var.get()
+        self.state.keyframes.looping = self.loop_btn.get()
 
     def _clear_keyframes(self):
         self.state.keyframes.clear()
@@ -405,25 +640,69 @@ class CineWaveGUI:
             except Exception as e:
                 messagebox.showerror("Load Error", str(e))
 
+    # ── Demo Move ────────────────────────────────────────────────────────
+
+    def _load_demo_move(self):
+        """Put demo.py's canned move on the timeline and arm Loop for it."""
+        count = demo.load(self.state)
+        self.tl_selected_kf = None
+        self._update_kf_editor()
+        self.loop_btn.set(True)
+        self._on_loop_toggle()
+        print(f"[DEMO] Loaded {count} keyframes over "
+              f"{demo.DEMO_DURATION:.0f}s — plays once the arm reports Ready.")
+
+    def _start_demo_move(self) -> bool:
+        """Start the demo once the control loop is past homing.
+
+        Returns True once it has fired, so the caller can stop asking. Deferred
+        rather than started at build time because until Phase 2 finishes there
+        is nothing to command: the joints are unhomed and the control loop
+        ignores playback targets for them.
+        """
+        if self.state.is_estopped() or not self.state.is_homing_complete():
+            return False
+        # An operator who hit Play during startup has already started it —
+        # firing here would read as the button stopping playback by itself.
+        if (not self.state.keyframes.is_playing()
+                and self.state.keyframes.count() >= 2):
+            self._toggle_playback()
+        return True
+
     # ── Keyframe Editor Callbacks ────────────────────────────────────────
 
     def _update_kf_editor(self):
         """Sync editor fields to the currently selected keyframe."""
         kfs = self.state.keyframes.get_all()
         idx = self.tl_selected_kf
-        if idx is None or idx < 0 or idx >= len(kfs):
+        selected = idx is not None and 0 <= idx < len(kfs)
+
+        # Swap the whole field group for a hint rather than showing empty
+        # boxes that look editable but write to nothing. Tracked with a flag,
+        # not winfo_ismapped(), which does not update until the next idle pass
+        # and so would report the previous frame's answer.
+        if selected != self._kf_fields_shown:
+            self._kf_fields_shown = selected
+            if selected:
+                self.kf_hint.pack_forget()
+                self.kf_fields.pack(side="left")
+            else:
+                self.kf_fields.pack_forget()
+                self.kf_hint.pack(side="left")
+
+        if not selected:
             self.kf_time_var.set("")
-            self.kf_ease_var.set(EaseType.EASE_IN_OUT.value)
-            for v in self.kf_pos_vars.values():
-                v.set("")
+            for var in self.kf_pos_vars.values():
+                var.set("")
             return
 
         kf = kfs[idx]
         self.kf_time_var.set(f"{kf.time:.2f}")
-        self.kf_ease_var.set(kf.ease_type.value)
+        self.kf_ease.set(kf.ease_type.value)
         for jdef in JOINT_DEFS:
             motor_id = jdef["motor_id"]
-            self.kf_pos_vars[motor_id].set(f"{kf.positions.get(motor_id, 0.0):.3f}")
+            self.kf_pos_vars[motor_id].set(
+                f"{kf.positions.get(motor_id, 0.0):.3f}")
 
     def _reselect_after_sort(self, new_t: float):
         """Keyframes re-sort on any time edit — follow the moved one by time."""
@@ -472,108 +751,281 @@ class CineWaveGUI:
 
     # ── Timeline Canvas Drawing ──────────────────────────────────────────
 
-    def _time_to_x(self, t: float) -> float:
-        return self.TL_PAD_LEFT + (t - self.tl_scroll_offset) * self.TL_PIXELS_PER_SEC
+    def _time_to_x(self, time_s: float) -> float:
+        return self.TL_GUTTER + (time_s - self.tl_scroll_offset) * self.tl_zoom
 
     def _x_to_time(self, x: float) -> float:
-        return (x - self.TL_PAD_LEFT) / self.TL_PIXELS_PER_SEC + self.tl_scroll_offset
+        return (x - self.TL_GUTTER) / self.tl_zoom + self.tl_scroll_offset
+
+    def _track_y(self, index: int) -> float:
+        """Vertical center of the track for the index'th joint."""
+        return self.TL_RULER_H + index * self._tl_track_h + self._tl_track_h / 2
+
+    def _value_y(self, index: int, jdef: dict, value: float) -> float:
+        """Where a joint position sits inside its track, high value = high up.
+
+        Each track is scaled to its own joint's travel, so a track that looks
+        near the top means near that joint's limit — not near some shared
+        maximum that would make the small-travel joints unreadable.
+        """
+        low, high = position_range(jdef)
+        span = high - low
+        y_top = self.TL_RULER_H + index * self._tl_track_h + self.TL_TRACK_PAD
+        y_bottom = (self.TL_RULER_H + (index + 1) * self._tl_track_h
+                    - self.TL_TRACK_PAD)
+        if span <= 0:
+            return (y_top + y_bottom) / 2
+        fraction = max(0.0, min(1.0, (value - low) / span))
+        return y_bottom - fraction * (y_bottom - y_top)
+
+    @staticmethod
+    def _ruler_step(zoom: float) -> float:
+        """Seconds between labelled ticks: the smallest step from a 1-2-5 ramp
+        that leaves room for its own label.
+
+        The old ruler stepped a float by 0.5 and labelled whenever the value
+        landed near an integer, so accumulated error eventually printed two
+        neighbouring ticks as the same second.
+        """
+        for step in (0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60):
+            if step * zoom >= 56:
+                return float(step)
+        return 120.0
 
     def _draw_timeline(self):
         c = self.tl_canvas
-        c.delete("all")
-        w = c.winfo_width()
-        h = c.winfo_height()
-        if w < 10:
+        width = c.winfo_width()
+        height = c.winfo_height()
+        if width < 10 or height < 10:
             return
 
         kfs = self.state.keyframes.get_all()
-        header_y = self.TL_HEADER_H
-        track_h = self.TL_TRACK_H
+        playing = self.state.keyframes.is_playing()
+        play_t = self.state.keyframes.get_playback_time() if playing else None
 
-        t_min = self.tl_scroll_offset
-        t_max = self._x_to_time(w)
+        # Redrawing four tracks 25 times a second is most of this GUI's CPU
+        # cost on a Pi, and nearly every frame is identical to the last one.
+        signature = (
+            width, height, self.tl_zoom, round(self.tl_scroll_offset, 3),
+            self.tl_selected_kf, round(play_t, 3) if playing else None,
+            tuple((round(k.time, 4), k.ease_type,
+                   tuple(sorted(k.positions.items()))) for k in kfs),
+        )
+        if signature == self._tl_signature:
+            return
+        self._tl_signature = signature
 
-        # ── Time ruler: ticks every 0.5 s, labels every 1 s ──
-        t = max(0.0, math.floor(t_min * 2) / 2)
-        while t <= t_max + 0.5:
-            x = self._time_to_x(t)
-            if self.TL_PAD_LEFT <= x <= w:
-                is_major = abs(t - round(t)) < 0.01
-                tick_h = header_y - 4 if is_major else 8
-                c.create_line(x, header_y - tick_h, x, header_y,
-                              fill=self.FG_DIM if is_major else "#30363d", width=1)
-                if is_major:
-                    c.create_text(x, 4, text=f"{t:.0f}s", anchor="n",
-                                  fill=self.FG_DIM, font=self.FONT_XS)
-            t += 0.5
+        c.delete("all")
+        n = len(JOINT_DEFS)
+        # Tracks divide the panel evenly. Capping the height instead would
+        # leave a band of empty inset below them that reads as broken layout.
+        self._tl_track_h = max(self.TL_TRACK_MIN_H,
+                               (height - self.TL_RULER_H) / max(1, n))
+        tracks_bottom = self.TL_RULER_H + n * self._tl_track_h
 
-        # ── Track backgrounds & labels ──
+        self._draw_tracks(c, width, tracks_bottom, height)
+        self._draw_ruler(c, width, tracks_bottom)
+        self._draw_curves(c, width, kfs, signature)
+        self._draw_keyframes(c, width, kfs)
+
+        if not kfs:
+            c.create_text(
+                (self.TL_GUTTER + width) / 2, self.TL_RULER_H + (
+                    tracks_bottom - self.TL_RULER_H) / 2,
+                text="Press ⏺ Record to capture the current pose",
+                fill=t.TEXT_DIM, font=t.ui(t.SIZE_SM), anchor="center")
+
+        # ── Selection marker, then playhead on top of everything ──
+        if self.tl_selected_kf is not None and 0 <= self.tl_selected_kf < len(kfs):
+            sx = self._time_to_x(kfs[self.tl_selected_kf].time)
+            if self.TL_GUTTER <= sx <= width:
+                c.create_line(sx, self.TL_RULER_H, sx, tracks_bottom,
+                              fill=t.mix(t.BG_INSET, t.TEXT, 0.35), width=1,
+                              dash=(3, 3))
+        if playing:
+            self._draw_playhead(c, width, play_t, tracks_bottom)
+
+    def _draw_tracks(self, c, width, tracks_bottom, height):
         for i, jdef in enumerate(JOINT_DEFS):
             motor_id = jdef["motor_id"]
-            y0 = header_y + i * track_h
-            ymid = y0 + track_h / 2
+            color = t.joint_color(motor_id)
+            y0 = self.TL_RULER_H + i * self._tl_track_h
+            y1 = y0 + self._tl_track_h
 
-            c.create_rectangle(0, y0, w, y0 + track_h,
-                               fill="#0f1319" if i % 2 == 0 else "#12171e",
-                               outline="")
-            c.create_text(8, ymid, text=f"J{motor_id}", anchor="w",
-                          fill=self.TRACK_COLORS.get(motor_id, self.FG), font=self.FONT_SM)
-            c.create_line(self.TL_PAD_LEFT, ymid, w, ymid,
-                          fill="#21262d", width=1, dash=(2, 4))
+            c.create_rectangle(0, y0, width, y1, outline="",
+                               fill=t.BG_SUNKEN if i % 2 == 0 else t.BG_INSET)
+            # Baseline at the joint's rest pose, so the sign of a move is
+            # readable off the curve without checking the numbers.
+            low, high = position_range(jdef)
+            rest = 0.0 if low <= 0.0 <= high else low
+            c.create_line(self.TL_GUTTER, self._value_y(i, jdef, rest),
+                          width, self._value_y(i, jdef, rest),
+                          fill=t.mix(t.BG_INSET, color, 0.18), width=1)
+            c.create_line(self.TL_GUTTER, y1, width, y1,
+                          fill=t.BORDER_SOFT, width=1)
 
-        # ── Keyframe dots & connecting segments ──
+        # The gutter is painted last so tracks cannot bleed under the labels.
+        c.create_rectangle(0, self.TL_RULER_H, self.TL_GUTTER, tracks_bottom,
+                           fill=t.BG_PANEL, outline="")
         for i, jdef in enumerate(JOINT_DEFS):
             motor_id = jdef["motor_id"]
-            ymid = header_y + i * track_h + track_h / 2
-            color = self.TRACK_COLORS.get(motor_id, self.FG)
+            ymid = self._track_y(i)
+            color = t.joint_color(motor_id)
+            c.create_rectangle(t.PAD_MD, ymid - 5, t.PAD_MD + 3, ymid + 5,
+                               fill=color, outline="")
+            c.create_text(t.PAD_MD + 9, ymid, text=f"J{motor_id}", anchor="w",
+                          fill=t.TEXT_MUTED, font=t.ui(t.SIZE_SM))
+        c.create_line(self.TL_GUTTER, self.TL_RULER_H, self.TL_GUTTER,
+                      tracks_bottom, fill=t.BORDER, width=1)
+        if tracks_bottom < height:
+            c.create_line(0, tracks_bottom, width, tracks_bottom,
+                          fill=t.BORDER_SOFT, width=1)
 
-            prev_x = None
+    def _draw_ruler(self, c, width, tracks_bottom):
+        c.create_rectangle(0, 0, width, self.TL_RULER_H, fill=t.BG_PANEL,
+                           outline="")
+        step = self._ruler_step(self.tl_zoom)
+        minor = step / 5.0
+        t_min = self._x_to_time(self.TL_GUTTER)
+        t_max = self._x_to_time(width)
+
+        first = int(math.floor(max(0.0, t_min) / minor))
+        last = int(math.ceil(t_max / minor))
+        for k in range(first, last + 1):
+            time_s = k * minor
+            if time_s < 0:
+                continue
+            x = self._time_to_x(time_s)
+            if not (self.TL_GUTTER <= x <= width):
+                continue
+            # Integer arithmetic on the tick index, so "is this a major tick"
+            # never depends on how much float error has accumulated.
+            major = k % 5 == 0
+            c.create_line(x, self.TL_RULER_H - (8 if major else 4),
+                          x, self.TL_RULER_H,
+                          fill=t.TEXT_DIM if major else t.BORDER, width=1)
+            if major:
+                c.create_text(
+                    x + 4, 5,
+                    text=f"{time_s:g}s" if step < 1 else f"{time_s:.0f}s",
+                    anchor="nw", fill=t.TEXT_DIM, font=t.mono(t.SIZE_XS))
+                c.create_line(x, self.TL_RULER_H, x, tracks_bottom,
+                              fill=t.mix(t.BG_INSET, t.TEXT, 0.06), width=1)
+
+        c.create_line(0, self.TL_RULER_H, width, self.TL_RULER_H,
+                      fill=t.BORDER, width=1)
+
+    def _curves(self, width, kfs, signature) -> dict[int, list[float]]:
+        """Polyline points per joint for the interpolated motion, cached.
+
+        Sampling the store once per 4 px is the expensive part of a redraw, and
+        it only changes when the keyframes or the view do — not when the
+        playhead moves. Caching on the geometry alone keeps playback, which
+        redraws every frame, from re-interpolating the whole timeline 25 times
+        a second.
+        """
+        width_sig, _height, zoom, scroll, _sel, _play, kf_sig = signature
+        key = (width_sig, zoom, scroll, kf_sig, self._tl_track_h)
+        if key == self._curve_key:
+            return self._curve_points
+        self._curve_key = key
+
+        points: dict[int, list[float]] = {}
+        if len(kfs) >= 2:
+            x_from = max(self.TL_GUTTER, self._time_to_x(kfs[0].time))
+            x_to = min(width, self._time_to_x(kfs[-1].time))
+            if x_to > x_from:
+                store = self.state.keyframes
+                xs = list(range(int(x_from), int(x_to), self.TL_CURVE_STEP))
+                xs.append(x_to)
+                for x in xs:
+                    # One interpolate() per sample, not one per joint per
+                    # sample: it returns every joint's position at that time.
+                    at = store.interpolate(self._x_to_time(x))
+                    for i, jdef in enumerate(JOINT_DEFS):
+                        value = at.get(jdef["motor_id"])
+                        if value is not None:
+                            points.setdefault(jdef["motor_id"], []).extend(
+                                (x, self._value_y(i, jdef, value)))
+        self._curve_points = points
+        return points
+
+    def _draw_curves(self, c, width, kfs, signature):
+        """The interpolated path each joint will actually take.
+
+        This is the whole reason the tracks are tall: a dope sheet of dots on a
+        line tells you *when* a joint moves, and nothing about how far or how
+        abruptly. The curve shows the easing directly — an Ease In/Out reads as
+        an S, a Linear as a straight ramp — which is the thing being tuned.
+        """
+        for motor_id, pts in self._curves(width, kfs, signature).items():
+            if len(pts) >= 4:
+                c.create_line(*pts, fill=t.mix(t.BG_INSET,
+                                               t.joint_color(motor_id), 0.75),
+                              width=2, capstyle="round", joinstyle="round")
+
+    def _draw_keyframes(self, c, width, kfs):
+        r = self.TL_DOT_R
+        for i, jdef in enumerate(JOINT_DEFS):
+            motor_id = jdef["motor_id"]
+            color = t.joint_color(motor_id)
+
             for ki, kf in enumerate(kfs):
                 if motor_id not in kf.positions:
                     continue
                 x = self._time_to_x(kf.time)
-
-                if prev_x is not None and self.TL_PAD_LEFT <= x:
-                    # Dashed segment = eased, solid = linear
-                    dash = () if kf.ease_type == EaseType.LINEAR else (4, 2)
-                    c.create_line(prev_x, ymid, x, ymid,
-                                  fill="#21262d", width=1, dash=dash)
-                prev_x = x
-
-                if x < self.TL_PAD_LEFT - 10 or x > w + 10:
+                if x < self.TL_GUTTER - r or x > width + r:
                     continue
+                y = self._value_y(i, jdef, kf.positions[motor_id])
 
-                r = self.TL_DOT_R
-                is_selected = (ki == self.tl_selected_kf)
-                c.create_oval(x - r, ymid - r, x + r, ymid + r, fill=color,
-                              outline=self.YELLOW if is_selected else "",
-                              width=2 if is_selected else 0, tags=f"kf_{ki}")
+                # A diamond, not a circle: it reads as a keyframe, and it is
+                # distinguishable from the round slider handles at a glance.
+                selected = ki == self.tl_selected_kf
+                size = r + (2 if selected else 0)
+                c.create_polygon(
+                    x, y - size, x + size, y, x, y + size, x - size, y,
+                    fill=color, outline=t.TEXT if selected else t.BG_INSET,
+                    width=2 if selected else 1, tags=f"kf_{ki}")
 
-        # ── Playback cursor ──
-        if self.state.keyframes.is_playing():
-            px = self._time_to_x(self.state.keyframes.get_playback_time())
-            if self.TL_PAD_LEFT <= px <= w:
-                c.create_line(px, 0, px, h, fill=self.RED, width=2)
+    def _draw_playhead(self, c, width, play_t, tracks_bottom):
+        px = self._time_to_x(play_t)
+        if not (self.TL_GUTTER <= px <= width):
+            return
+        c.create_line(px, self.TL_RULER_H - 8, px, tracks_bottom,
+                      fill=t.DANGER, width=1)
+        c.create_polygon(px - 5, self.TL_RULER_H - 8, px + 5,
+                         self.TL_RULER_H - 8, px, self.TL_RULER_H,
+                         fill=t.DANGER, outline="")
 
-        # ── Selection marker ──
-        if self.tl_selected_kf is not None and 0 <= self.tl_selected_kf < len(kfs):
-            sx = self._time_to_x(kfs[self.tl_selected_kf].time)
-            c.create_line(sx, 0, sx, h, fill=self.YELLOW, width=1, dash=(3, 3))
+        # An opaque badge, not floating text: the readout sweeps across the
+        # ruler's own tick labels, and two numbers overlapping is worse than
+        # one of them being covered.
+        label = f"{play_t:.2f}s"
+        half = 20
+        bx = min(max(px + 4, self.TL_GUTTER), width - 2 * half - 2)
+        w.round_rect(c, bx, 2, bx + 2 * half, 16, t.RADIUS_SM,
+                     fill=t.DANGER, outline="")
+        c.create_text(bx + half, 9, text=label, anchor="center",
+                      fill=t.TEXT_ON_ACCENT, font=t.mono(t.SIZE_XS, "bold"))
 
     # ── Timeline Mouse Events ────────────────────────────────────────────
 
     def _find_kf_at(self, x: float, y: float) -> Optional[int]:
         """Return index of the keyframe near (x, y), or None."""
-        hit_r = self.TL_DOT_R + 4
+        hit_r = self.TL_DOT_R + 5
         for ki, kf in enumerate(self.state.keyframes.get_all()):
             kx = self._time_to_x(kf.time)
             if abs(x - kx) >= hit_r:
                 continue
             for i, jdef in enumerate(JOINT_DEFS):
-                if jdef["motor_id"] not in kf.positions:
+                value = kf.positions.get(jdef["motor_id"])
+                if value is None:
                     continue
-                ymid = self.TL_HEADER_H + i * self.TL_TRACK_H + self.TL_TRACK_H / 2
-                if abs(y - ymid) < hit_r:
+                # Anywhere in the track's row counts, not just on the marker:
+                # a diamond riding high on its curve is a small target, and
+                # the column is unambiguous once the x test has passed.
+                top = self.TL_RULER_H + i * self._tl_track_h
+                if top <= y <= top + self._tl_track_h:
                     return ki
         return None
 
@@ -593,7 +1045,7 @@ class CineWaveGUI:
     def _tl_drag(self, event):
         if self.tl_drag_kf is None:
             return
-        dt = (event.x - self.tl_drag_start_x) / self.TL_PIXELS_PER_SEC
+        dt = (event.x - self.tl_drag_start_x) / self.tl_zoom
         new_t = max(0.0, self.tl_drag_start_time + dt)
         self.state.keyframes.update_keyframe_time(self.tl_drag_kf, new_t)
         found = self._reselect_after_sort(new_t)
@@ -616,15 +1068,36 @@ class CineWaveGUI:
         self._update_kf_editor()
 
     def _tl_scroll(self, event):
-        # Horizontal pan. Button-4/5 (X11) carry no .delta, so check .num first.
+        # Horizontal pan, or zoom with Ctrl held. Button-4/5 (X11) carry no
+        # .delta, so check .num first.
         up = getattr(event, "num", 0) == 4 or getattr(event, "delta", 0) > 0
-        self.tl_scroll_offset = max(0.0, self.tl_scroll_offset + (-0.5 if up else 0.5))
+        if event.state & 0x4:      # Control
+            self._zoom(1.15 if up else 1 / 1.15, pivot_x=event.x)
+        else:
+            self.tl_scroll_offset = max(
+                0.0, self.tl_scroll_offset + (-40 if up else 40) / self.tl_zoom)
+
+    def _zoom_in(self):
+        self._zoom(1.25)
+
+    def _zoom_out(self):
+        self._zoom(1 / 1.25)
+
+    def _zoom(self, factor: float, pivot_x: Optional[float] = None):
+        """Scale the timeline, holding the time under `pivot_x` in place."""
+        if pivot_x is None:
+            pivot_x = self.TL_GUTTER
+        anchor_t = self._x_to_time(pivot_x)
+        self.tl_zoom = max(self.TL_ZOOM_MIN,
+                           min(self.TL_ZOOM_MAX, self.tl_zoom * factor))
+        self.tl_scroll_offset = max(
+            0.0, anchor_t - (pivot_x - self.TL_GUTTER) / self.tl_zoom)
 
     # ── Slider / Mode Callbacks ──────────────────────────────────────────
 
     def _on_slider(self, motor_id: int, value: float):
-        # Ignore programmatic .set() during gamepad/playback — those write the
-        # target themselves, and echoing it back would fight the control loop.
+        # Ignore drags during gamepad/playback — those write the target
+        # themselves, and echoing it back would fight the control loop.
         if (self.state.get_mode() == InputMode.SLIDERS
                 and not self.state.keyframes.is_playing()):
             self.state.set_target(motor_id, value)
@@ -639,8 +1112,12 @@ class CineWaveGUI:
 
     def _zero_all(self):
         for motor_id, slider in self.sliders.items():
-            slider.set(0.0)
-            self.state.set_target(motor_id, 0.0)
+            # Clamped, because zero is outside some joints' travel — J3 runs
+            # 0.0 … 2.0 — and the handle must not claim a pose the control
+            # loop will refuse to command.
+            value = max(slider.minimum, min(slider.maximum, 0.0))
+            slider.set(value)
+            self.state.set_target(motor_id, value)
 
     def _confirm_manual_home(self):
         self.state.confirm_manual_home()
@@ -658,18 +1135,6 @@ class CineWaveGUI:
         if self.state.toggle_mode() == InputMode.SLIDERS:
             self._sync_sliders()
 
-    def _draw_axis_bar(self, canvas: tk.Canvas, value: float):
-        canvas.delete("all")
-        w = int(canvas.cget("width"))
-        h = int(canvas.cget("height"))
-        center_x = w // 2
-        canvas.create_line(center_x, 0, center_x, h, fill="#484f58", width=1)
-        if abs(value) > 0.01:
-            bar_w = int(abs(value) * (w // 2))
-            x0, x1 = ((center_x, center_x + bar_w) if value > 0
-                      else (center_x - bar_w, center_x))
-            canvas.create_rectangle(x0, 1, x1, h - 1, fill=self.ACCENT, outline="")
-
     # ── Poll Loop ────────────────────────────────────────────────────────
 
     def _poll_state(self):
@@ -680,73 +1145,108 @@ class CineWaveGUI:
         is_playing = self.state.keyframes.is_playing()
         estopped = self.state.is_estopped()
 
-        for motor_id, labels in self.readouts.items():
-            joint = snapshot.get(motor_id)
-            if joint is None:
-                continue
-            labels["pos"].configure(text=f"{joint.actual_rev:+.3f} rev",
-                                    fg=self.GREEN if joint.enabled else self.RED)
-            labels["vel"].configure(text=f"{joint.actual_vel:+.3f} rev/s")
-            labels["torque"].configure(text=f"{joint.actual_torque:+.3f} Nm")
-            labels["target"].configure(
-                text=f"{joint.target_rev:+.3f} rev",
-                fg=self.RED if is_playing
-                else (self.PURPLE if mode == InputMode.GAMEPAD else self.FG))
+        if self._demo_pending and self._start_demo_move():
+            self._demo_pending = False
+            is_playing = self.state.keyframes.is_playing()
+
+        self._update_joints(snapshot, mode, is_playing, estopped)
 
         # Anything that moves targets behind the slider's back: gamepad,
         # playback, and the E-Stop / fault re-sync in the control loop.
         if mode == InputMode.GAMEPAD or is_playing or estopped:
             self._sync_sliders()
 
-        if mode == InputMode.GAMEPAD:
-            self.mode_btn.configure(text="Mode: GAMEPAD", fg=self.PURPLE)
-        else:
-            self.mode_btn.configure(text="Mode: SLIDERS", fg=self.ACCENT)
+        gamepad_mode = mode == InputMode.GAMEPAD
+        self.mode_btn.configure_button(
+            text="Mode: GAMEPAD" if gamepad_mode else "Mode: SLIDERS",
+            accent=t.VIOLET if gamepad_mode else t.ACCENT)
 
-        if gamepad.connected:
-            self.gamepad_indicator.configure(
-                text=f"Gamepad: {gamepad.device_name}", fg=self.GREEN)
-        else:
-            self.gamepad_indicator.configure(
-                text="Gamepad: searching...", fg=self.FG_DIM)
+        self._update_gamepad(gamepad, speed)
+        self._update_status(estopped, is_playing)
 
-        self.speed_label.configure(text=f"Speed: {speed:.1f}x")
-
-        self._draw_axis_bar(self.axis_bars["LX"], gamepad.left_x)
-        self._draw_axis_bar(self.axis_bars["LY"], gamepad.left_y)
-        self._draw_axis_bar(self.axis_bars["RX"], gamepad.right_x)
-        self._draw_axis_bar(self.axis_bars["RY"], gamepad.right_y)
-
-        status = self.state.get_status()
-        if estopped:
-            color = self.RED
-        elif is_playing:
-            color = self.CYAN
-        elif "Ready" in status:
-            color = self.GREEN
-        elif "Homing" in status or "Initializing" in status:
-            color = self.ORANGE
-        else:
-            color = self.FG
-        self.status_label.configure(text=status, fg=color)
-
-        if estopped:
-            self.estop_btn.configure(text="RESET", bg=self.ORANGE)
-        else:
-            self.estop_btn.configure(text="E-STOP", bg=self.RED)
+        self.estop_btn.configure_button(
+            text="RESET" if estopped else "E-STOP",
+            variant="warn" if estopped else "danger")
+        self.play_btn.configure_button(
+            text="⏹  Stop" if is_playing else "▶  Play",
+            variant="danger" if is_playing else "success")
 
         # The confirm button only matters until the handshake is done
         if self.state.is_manual_home_confirmed():
-            self.manual_home_btn.configure(text=f"J{MANUAL_HOME_MOTOR_ID} ✓", bg=self.BG_CARD,
-                                  fg=self.GREEN, state="disabled")
+            self.manual_home_btn.configure_button(
+                text=f"J{MANUAL_HOME_MOTOR_ID} ✓", variant="default",
+                accent=t.OK, enabled=False)
 
-        if is_playing:
-            self.play_btn.configure(text="⏹ Stop", bg=self.RED)
-        else:
-            self.play_btn.configure(text="▶ Play", bg=self.GREEN)
+        count = self.state.keyframes.count()
+        duration = self.state.keyframes.duration()
+        self.kf_count_label.configure(
+            text="no keyframes" if count == 0
+            else f"{count} keyframe{'s' if count != 1 else ''} · {duration:.2f}s")
 
         self._draw_timeline()
-        self.root.after(40, self._poll_state)
+        self.root.after(self.POLL_MS, self._poll_state)
+
+    def _update_joints(self, snapshot, mode, is_playing, estopped):
+        for jdef in JOINT_DEFS:
+            motor_id = jdef["motor_id"]
+            joint = snapshot.get(motor_id)
+            labels = self.readouts.get(motor_id)
+            if joint is None or labels is None:
+                continue
+
+            labels["pos"].configure(text=f"{joint.actual_rev:+.3f}")
+            labels["vel"].configure(text=f"{joint.actual_vel:+.3f}")
+            labels["torque"].configure(text=f"{joint.actual_torque:+.3f}")
+            labels["target"].configure(
+                text=f"{joint.target_rev:+.3f}",
+                fg=t.DANGER if is_playing
+                else (t.VIOLET if mode == InputMode.GAMEPAD else t.TEXT_MUTED))
+
+            self.sliders[motor_id].set_actual(joint.actual_rev)
+            limit = motor_torque_limit(jdef)
+            self.torque_meters[motor_id].set(
+                abs(joint.actual_torque) / limit if limit > 0 else 0.0)
+
+            if estopped:
+                dot_color, text = t.DANGER, "e-stop"
+            elif jdef.get("needs_homing", False) and not joint.homed:
+                dot_color, text = t.WARN, "unhomed"
+            elif joint.enabled:
+                dot_color, text = t.OK, "live"
+            else:
+                dot_color, text = t.TEXT_DIM, "idle"
+            self.joint_dots[motor_id].set(dot_color)
+            self.joint_states[motor_id].configure(text=text, fg=dot_color)
+
+    def _update_gamepad(self, gamepad, speed):
+        if gamepad.connected:
+            self.gamepad_dot.set(t.OK)
+            self.gamepad_indicator.configure(text=gamepad.device_name,
+                                             fg=t.TEXT_MUTED)
+        else:
+            self.gamepad_dot.set(t.TEXT_DIM)
+            self.gamepad_indicator.configure(text="searching…", fg=t.TEXT_DIM)
+
+        self.speed_label.configure(text=f"{speed:.1f}×")
+        self.axis_bars["LX"].set(gamepad.left_x)
+        self.axis_bars["LY"].set(gamepad.left_y)
+        self.axis_bars["RX"].set(gamepad.right_x)
+        self.axis_bars["RY"].set(gamepad.right_y)
+
+    def _update_status(self, estopped, is_playing):
+        status = self.state.get_status()
+        if estopped:
+            color = t.DANGER
+        elif is_playing:
+            color = t.INFO
+        elif "Ready" in status:
+            color = t.OK
+        elif "Homing" in status or "Initializing" in status:
+            color = t.WARN
+        else:
+            color = t.TEXT_MUTED
+        self.status_dot.set(color)
+        self.status_label.configure(text=status, fg=color)
 
     def _on_close(self):
         self.state.keyframes.stop_playback()

@@ -99,32 +99,67 @@ JOINT_DEFS = [
         "stall_torque_threshold": 0.40,  # must stay well below the drive torque
         "needs_homing": True,
     },
-    # {
-    #     "label": "J5 · Pitch",
-    #     "motor_id": 5,
-    #     "design_torque": 4.5,
-    #     "gear_ratio": 5.0,
-    #     "position_min": -0.875,
-    #     "position_max": 0.875,
-    #     "hard_stop_to_center": -1.15,   # measure before enabling
-    #     "homing_velocity": 0.5,
-    #     "homing_max_torque": 0.60,
-    #     "stall_torque_threshold": 0.40,
-    #     "needs_homing": True,
-    # },
-    # {
-    #     "label": "J6 · Roll",
-    #     "motor_id": 6,
-    #     # Direct drive: the rotor limit IS the joint limit, and 1.6 Nm is
-    #     # 94% of the mj5208 peak. There is no torque headroom here at all.
-    #     "design_torque": 1.6,
-    #     "gear_ratio": 1.0,
-    #     "hard_stop_to_center": 0.5,
-    #     "position_min": -3.0,
-    #     "position_max": 3.0,
-    #     "needs_homing": False,
-    # },
 ]
+
+# ─── Staged Joints ───────────────────────────────────────────────────────────
+#
+# The wrist joints the arm has but the hardware run does not command yet. They
+# are kept as real entries rather than a commented-out block so the simulator
+# can bring up the whole six-axis arm — which is what makes the GUI's timeline
+# and the demo move representative of the finished machine — without any of
+# this reaching a motor.
+#
+# To put one on the hardware, move it into JOINT_DEFS above. J5 homes against a
+# hard stop and its hard_stop_to_center is a guess, so measure it first:
+#     python3 homing.py --id 5 --measure
+# A wrong value there drives the wrist into its stop and calls that center.
+
+STAGED_JOINT_DEFS = [
+    {
+        "label": "J5 · Pitch",
+        "motor_id": 5,
+        "design_torque": 4.5,
+        "gear_ratio": 5.0,
+        "position_min": -0.875,
+        "position_max": 0.875,
+        "hard_stop_to_center": -1.15,   # measure before enabling
+        "homing_velocity": 0.5,
+        "homing_max_torque": 0.60,
+        "stall_torque_threshold": 0.40,
+        "needs_homing": True,
+    },
+    {
+        "label": "J6 · Roll",
+        "motor_id": 6,
+        # Direct drive: the rotor limit IS the joint limit, and 1.6 Nm is
+        # 94% of the mj5208 peak. There is no torque headroom here at all.
+        "design_torque": 1.6,
+        "gear_ratio": 1.0,
+        "hard_stop_to_center": 0.5,
+        "position_min": -3.0,
+        "position_max": 3.0,
+        "needs_homing": False,
+    },
+]
+
+
+def enable_staged_joints() -> list[dict]:
+    """Add STAGED_JOINT_DEFS to the active set. Simulation and tests only.
+
+    Mutates JOINT_DEFS in place and returns it: every module binds that list
+    object at import time (`from config import JOINT_DEFS`), so rebinding the
+    name here would leave all of them looking at the old four-joint list.
+
+    Never call this on the hardware path — a staged joint's geometry has not
+    been measured, and homing one against a guessed hard_stop_to_center is how
+    a wrist gets driven into its own stop.
+    """
+    known = {jdef["motor_id"] for jdef in JOINT_DEFS}
+    JOINT_DEFS.extend(jdef for jdef in STAGED_JOINT_DEFS
+                      if jdef["motor_id"] not in known)
+    JOINT_DEFS.sort(key=lambda jdef: jdef["motor_id"])
+    return JOINT_DEFS
+
 
 # J3 has no hard stop, so it cannot be homed automatically. The control loop
 # holds it where it sits and waits for the operator to place it by hand and

@@ -5,6 +5,9 @@
 *.SLDASM.bak
 *.swp
 
+# moteus calibration / commissioning logs (tune.py, moteus_tool)
+moteus-cal-*.log
+
 # Python
 __pycache__/
 *.py[cod]

@@ -1,0 +1,37 @@
+# CineWave Python dependencies.
+#
+# Pinned against the verified environment: Debian 13 (trixie), Python 3.13,
+# aarch64 / Raspberry Pi 5. The system Python is externally managed (PEP 668),
+# so install into a venv rather than system-wide:
+#
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements.txt
+#
+# tkinter (gui.py) is not on PyPI. It comes from the system python3-tk and is
+# inherited by the venv:  sudo apt install python3-tk
+
+# ── Arm control stack (main.py) ──────────────────────────────────────────────
+moteus==1.1.1                    # control.py, homing.py — CAN-FD. Pulls python-can.
+evdev==1.9.3                     # gamepad.py. Optional: gamepad.py degrades to GUI-only
+                                 # without it. Linux-only, and builds a C extension —
+                                 # needs python3-dev and linux headers present.
+
+# ── stream.py — standalone camera pipeline, not part of the arm stack ────────
+opencv-contrib-python==5.0.0.93  # KCF tracker + display windows. Superset of
+                                 # opencv-python, and mediapipe's own requirement —
+                                 # do NOT also install opencv-python, they collide in
+                                 # the same cv2/ directory.
+mediapipe==1.0.0                 # Interactive Segmenter. Only version with an
+                                 # aarch64 / py3.13 wheel. NOTE: 1.0.0 renamed the
+                                 # InteractiveSegmenterOptions kwargs and stream.py
+                                 # still targets the pre-1.0 API, so it raises on import
+                                 # until ported.
+numpy==2.5.2                     # stream.py frame buffers. Also a mediapipe dep.
+
+# ── Diagnostics ──────────────────────────────────────────────────────────────
+# Not imported by anything in src/. This is the moteus `tview` bench tool for
+# inspecting and tuning controllers directly. Drops ~250 MB of Qt into the venv,
+# so skip it on an install that only needs to run the arm.
+moteus-gui==1.1.1                # provides the `tview` and `moteus_tool` commands.
+                                 # Pulls PySide6 + qtconsole; needs a display (or
+                                 # QT_QPA_PLATFORM=offscreen) to actually open.

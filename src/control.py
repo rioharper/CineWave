@@ -50,6 +50,10 @@ from motion import clamp, slew_toward
 
 MOTEUS_MODE_FAULT = 1
 
+# How long a fault message holds the status line against the once-per-cycle
+# "Ready ·" rewrite, so it is readable rather than a 20 ms flicker.
+FAULT_MESSAGE_HOLD = 3.0    # seconds
+
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -275,22 +279,53 @@ async def control_loop(state: SharedState):
         motor_id: state.get_target(motor_id) for motor_id in controllers
     }
 
+    # A fault message has to outlive the cycle that wrote it: the status line
+    # is rewritten every 20 ms, so without a hold the operator never sees why
+    # the arm dropped out.
+    fault_message = ""
+    fault_message_until = 0.0
+
     while not state.should_shutdown():
         loop_start = time.monotonic()
 
         # ── E-Stop: stop every motor, command nothing ──
         if state.is_estopped():
             state.keyframes.stop_playback()
-            await _stop_all()
-            # Re-sync targets to actual positions so nothing jumps when the
-            # motors are re-enabled.
+            # Stop *and* query.  An unpowered arm keeps moving — a gravity-
+            # loaded joint sags as soon as the torque goes away — so a re-sync
+            # against the snapshot taken when the E-Stop landed would drift
+            # further from reality every cycle, and re-enabling would lurch
+            # the arm back up to a stale target.  Querying also keeps the GUI
+            # position readouts live instead of frozen.
             snapshot = state.get_joint_snapshot()
-            for motor_id in controllers:
+            for motor_id, controller in controllers.items():
                 state.update_joint(motor_id, enabled=False)
                 joint = snapshot.get(motor_id)
-                if joint is not None:
-                    commanded_targets[motor_id] = joint.actual_rev
-                    state.set_target(motor_id, joint.actual_rev)
+                actual_rev = joint.actual_rev if joint is not None else 0.0
+
+                try:
+                    result = await controller.set_stop(query=True)
+                except Exception as e:
+                    print(f"[CTRL] Error stopping motor {motor_id}: {e}")
+                    result = None
+
+                if result is not None and hasattr(result, "values"):
+                    # Defaults are the last known values, so a short query
+                    # cannot yank a target to zero.
+                    actual_rev = result.values.get(
+                        moteus.Register.POSITION, actual_rev)
+                    state.update_joint(
+                        motor_id,
+                        actual_rev=actual_rev,
+                        actual_vel=result.values.get(moteus.Register.VELOCITY, 0.0),
+                        actual_torque=result.values.get(moteus.Register.TORQUE, 0.0),
+                        motor_mode=result.values.get(
+                            moteus.Register.MODE,
+                            joint.motor_mode if joint is not None else 0),
+                    )
+
+                commanded_targets[motor_id] = actual_rev
+                state.set_target(motor_id, actual_rev)
             state.set_status("E-STOP ACTIVE  (B to reset / Start to enable)")
             await asyncio.sleep(period)
             continue
@@ -380,22 +415,26 @@ async def control_loop(state: SharedState):
                     state.update_joint(motor_id, enabled=False)
                     state.set_target(motor_id, actual_rev)
                     commanded_targets[motor_id] = actual_rev
-                    state.set_status(
+                    fault_message = (
                         f"{jdef['label']} FAULTED — target re-synced to "
                         f"{actual_rev:+.3f} rev"
                     )
+                    fault_message_until = loop_start + FAULT_MESSAGE_HOLD
 
             except Exception as e:
                 print(f"[CTRL] Error commanding {jdef['label']}: {e}")
 
         # ── Update the status line ──
         if not state.is_estopped():
-            state.set_status(
-                f"Ready · Mode: {mode.value} · "
-                f"Gamepad: {'connected' if gamepad.connected else 'not found'} · "
-                f"Speed: {speed:.1f}x"
-                f"{' · ▶ PLAYING' if is_playing else ''}"
-            )
+            if loop_start < fault_message_until:
+                state.set_status(fault_message)
+            else:
+                state.set_status(
+                    f"Ready · Mode: {mode.value} · "
+                    f"Gamepad: {'connected' if gamepad.connected else 'not found'} · "
+                    f"Speed: {speed:.1f}x"
+                    f"{' · ▶ PLAYING' if is_playing else ''}"
+                )
 
         elapsed = time.monotonic() - loop_start
         await asyncio.sleep(max(0, period - elapsed))

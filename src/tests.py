@@ -6,14 +6,19 @@ interpolation, playback timing, and the gamepad axis mapping.
     python3 tests.py
 
 No test framework, no hardware, no moteus/evdev needed. The slew limiter lives
-in motion.py precisely so it can be covered here; only the moteus command and
-telemetry path in control.py needs the arm attached.
+in motion.py precisely so it can be covered here.
+
+The control loop itself — startup, homing, E-Stop, fault recovery, playback —
+is covered by tests_sim.py, which runs it against the simulator in sim.py.
 """
 
 import time
 
+import config
+import demo
 from config import (
     JOINT_DEFS,
+    DEFAULT_VELOCITY_LIMIT,
     GAMEPAD_DEADZONE,
     GAMEPAD_MAX_VELOCITY,
     GAMEPAD_BUMPER_VELOCITY_FRAC,
@@ -26,6 +31,12 @@ from motion import clamp, slew_toward
 from gamepad import get_gamepad_velocity, normalize_stick, JOINT_AXIS
 from keyframes import EaseType, Keyframe, KeyframeStore, ease, record_keyframe_from_state
 from models import GamepadState, SharedState, JointState
+
+# Cover all six axes, not just the four the hardware currently commands: the
+# staged wrist joints are what `main.py --sim` brings up, and their definitions
+# want the same validation as the live ones. JOINT_DEFS is mutated in place, so
+# the `from config import JOINT_DEFS` above sees this too.
+config.enable_staged_joints()
 
 
 def test_easing():
@@ -258,6 +269,60 @@ def test_record_from_state():
     bare.joints[active[0]] = JointState(target_rev=0.5)
     record_keyframe_from_state(bare)
     assert bare.keyframes.get_all()[0].positions == {active[0]: 0.5}
+
+
+def test_demo_move():
+    """The canned sim-mode move stays inside every joint's travel and inside
+    its velocity limit, and closes the loop.
+
+    Both matter for what the demo is for: a keyframe past a limit gets silently
+    clamped by the control loop (so the curve on screen is a lie), and one the
+    joint cannot track leaves the actual readout lagging the target, which
+    reads as a broken panel rather than as a limit doing its job."""
+    kfs = demo.build()
+    store = KeyframeStore()
+    for kf in kfs:
+        store.add(kf)
+
+    assert kfs[0].time == 0.0
+    assert store.duration() == demo.DEMO_DURATION
+    assert kfs[0].positions == kfs[-1].positions, "demo does not loop cleanly"
+    # Every easing curve appears somewhere, since comparing them is the point
+    assert {kf.ease_type for kf in kfs} == set(EaseType)
+
+    for jdef in JOINT_DEFS:
+        motor_id = jdef["motor_id"]
+        low, high = position_range(jdef)
+        limit = jdef.get("velocity_limit", DEFAULT_VELOCITY_LIMIT)
+        label = jdef["label"]
+
+        for kf in kfs:
+            assert motor_id in kf.positions, f"{label} missing at t={kf.time}"
+            assert low <= kf.positions[motor_id] <= high, (
+                f"{label} keyframe at t={kf.time} is outside {low}…{high}")
+
+        # Sampled, not derived from the keyframe spacing: easing is what
+        # concentrates the travel, and the peak is the part that has to fit.
+        step = 0.02
+        previous = store.interpolate(0.0)[motor_id]
+        for i in range(1, int(demo.DEMO_DURATION / step) + 1):
+            current = store.interpolate(i * step)[motor_id]
+            velocity = abs(current - previous) / step
+            assert velocity <= limit, (
+                f"{label} demands {velocity:.2f} rev/s at t={i * step:.2f}, "
+                f"over its {limit} rev/s limit")
+            previous = current
+
+
+def test_demo_load_replaces_timeline():
+    state = SharedState()
+    state.keyframes.add(Keyframe(time=0.0, positions={1: 0.0}))
+    state.keyframes.start_playback()
+
+    count = demo.load(state)
+    assert count == len(demo.build())
+    assert state.keyframes.count() == count, "demo.load did not replace"
+    assert not state.keyframes.is_playing(), "demo.load left playback running"
 
 
 def test_shared_state():
