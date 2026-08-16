@@ -90,6 +90,18 @@ class JointHomingConfig:
 # These serve `--joint`/`--all-wrist` only. The application reads JOINT_DEFS
 # from config.py instead; keep the two in step when you retune a joint.
 #
+# "Keep the two in step" has now failed three ways on this pair of files, and
+# the third is the one to watch for, because it is the one that cannot be seen
+# by opening both files and comparing (Finding 37): a key that exists HERE and
+# is simply absent from JOINT_DEFS does not read as a disagreement — control.py
+# defaults past it in silence. That is what happened to the four `centering_*`
+# values below, which sat here carrying the numbers J4 was really homed with
+# while the app centred it at the dataclass default of 2.0 joint rev/s.
+#
+# So when adding a parameter here, add it to JOINT_DEFS as well, or accept that
+# only the standalone CLI will ever use it. tests.py enumerates the homing keys
+# a joint must declare, which is the only check that can catch an absence.
+#
 # Capstan-driven wrist joints share most tuning parameters.
 # Adjust hard_stop_to_center and homing_velocity sign per joint.
 
@@ -100,8 +112,12 @@ HOMING_PRESETS: dict[str, JointHomingConfig] = {
     # 0.22) until both were replaced by one measurement, 0.1715.
     "J4": JointHomingConfig(
         motor_id=4,
-        hard_stop_to_center=0.1715,     # joint rev — MEASURED, both stops under
-                                        # power at 1.2 Nm; re-measure on re-tension
+        # RE-MEASURED LOADED 2026-08-16: 0.1715 -> 0.14512, four runs, both
+        # stops under power at 1.2 Nm. The bare figure is 9.5 deg out now the
+        # wrist is fitted and the joint's travel is 104.48 deg rather than
+        # 123.47 — see config.py's J4 entry and Finding 39, which is open.
+        # Re-measure on re-tension AND on any change to what hangs off it.
+        hard_stop_to_center=0.14512,    # joint rev — MEASURED LOADED
         label="J4 Wrist Yaw",
         homing_velocity=-0.1,           # joint rev/s
         homing_max_torque=1.2,          # joint Nm (0.24 at the rotor thru 5:1)
@@ -113,34 +129,32 @@ HOMING_PRESETS: dict[str, JointHomingConfig] = {
         centering_accel_limit=0.5,      # joint rev/s²
         centering_max_torque=0.8,       # joint Nm
         centering_tolerance=0.01,       # joint rev (3.6°) — see the caveat below
-        position_min=-0.1715,           # joint rev
-        position_max=0.1715,
+        position_min=-0.14012,          # joint rev — measured less 1.8° margin
+        position_max=0.14012,
         gear_ratio=5.0,
     ),
-    "J5": JointHomingConfig(
-        motor_id=5,
-        hard_stop_to_center=-0.2,       # joint rev
-        label="J5 Wrist Pitch",
-        homing_velocity=0.1,
-        homing_max_torque=3.0,
-        stall_torque_threshold=2.0,
-        position_min=-0.175,
-        position_max=0.175,
-        gear_ratio=5.0,
-    ),
-    "J6": JointHomingConfig(
-        motor_id=6,
-        # Direct drive, so joint and rotor units coincide and these are
-        # unchanged by the joint-unit conversion.
-        hard_stop_to_center=0.8,        # TODO: measure with --measure
-        label="J6 Wrist Roll",
-        homing_velocity=-0.5,
-        homing_max_torque=0.60,
-        stall_torque_threshold=0.40,
-        position_min=-0.875,
-        position_max=0.875,
-        gear_ratio=1.0,
-    ),
+    # J5 AND J6 PRESETS REMOVED 2026-08-16. Neither joint has a hard stop, so
+    # neither can be homed by this file at all, and a preset that exists is a
+    # preset somebody can run.
+    #
+    #   J5 — travel bounded by CABLES (Finding 34; §4c "Corrected 2026-08-16").
+    #        Its preset carried homing_max_torque 3.0 / stall_torque_threshold
+    #        2.0, never measured and inherited as the placeholder J4's numbers
+    #        were replaced from. That is 2.5x the 1.2 Nm validated on J4's
+    #        Dyneema, and `--joint J5` would have driven it into cables at that
+    #        torque until a sustained stall it can only reach by damaging
+    #        something. It reaches step 12 by being hand-parked at mechanical
+    #        centre instead; config.py's J5 entry records the scheme.
+    #
+    #   J6 — rolls INDEFINITELY, established by the operator 2026-08-16. There
+    #        was never a stop for hard_stop_to_center 0.8 to be measured
+    #        against, and its ±0.875 rev disagreed 3.4x with config.py's ±3.0
+    #        while both described nothing. A seek would have run until the
+    #        15 s homing_timeout.
+    #
+    # This resolves the "config.py and homing.py disagree about J6" item in the
+    # J6 section of docs/motor-commissioning.md, in config.py's favour on the
+    # only question that mattered: the axis does not home.
 }
 
 
@@ -523,11 +537,12 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 examples:
-  %(prog)s --id 5 --offset 1.2          Home motor 5 with offset 1.2 rev
-  %(prog)s --joint J5                    Home J5 using preset config
-  %(prog)s --joint J4 J5 J6             Home all wrist joints sequentially
-  %(prog)s --id 5 --measure             Measure hard_stop_to_center for motor 5
-  %(prog)s --all-wrist                   Home J4, J5, J6 with preset configs
+  %(prog)s --id 4 --offset 0.1715       Home motor 4 with offset 0.1715 rev
+  %(prog)s --joint J4                    Home J4 using its preset config
+  %(prog)s --id 4 --measure             Measure hard_stop_to_center for motor 4
+
+J4 is the only joint on this arm with a hard stop, so it is the only preset.
+J5 and J6 cannot be homed by this file — see the note in HOMING_PRESETS.
 """,
     )
 
@@ -542,7 +557,8 @@ examples:
     )
     group.add_argument(
         "--all-wrist", action="store_true",
-        help="Home all wrist joints (J4, J5, J6) sequentially",
+        help="Home every joint that has a hard stop (J4 only — J5 and J6 have "
+             "none; see HOMING_PRESETS)",
     )
 
     parser.add_argument(
@@ -586,7 +602,10 @@ examples:
             )
         ]
     elif args.all_wrist:
-        configs = [HOMING_PRESETS[j] for j in ("J4", "J5", "J6")]
+        # Whatever has a preset, rather than a hardcoded ("J4","J5","J6") —
+        # that tuple would now KeyError on the two joints that were removed for
+        # having no stop to seek, which is a confusing way to be protected.
+        configs = list(HOMING_PRESETS.values())
     else:
         configs = [HOMING_PRESETS[j] for j in args.joint]
 

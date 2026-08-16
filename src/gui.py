@@ -53,14 +53,31 @@ class CineWaveGUI:
 
     POLL_MS = 40
 
-    def __init__(self, state: SharedState, demo_move: bool = False):
+    def __init__(self, state: SharedState, demo_move: bool = False,
+                 autoplay: bool = False):
         self.state = state
         self.simulated = sim_active()
 
-        # Load the canned move onto the timeline and play it once the control
-        # loop reports Ready, so the panel demonstrates itself instead of
-        # opening on an empty inset. See demo.py; main.py decides when to ask.
-        self._demo_pending = demo_move
+        # Load the canned move onto the timeline. See demo.py; main.py decides
+        # when to ask.
+        self._demo_load = demo_move
+
+        # ...and, separately, whether to START it the moment the control loop
+        # reports Ready. In simulation that is the whole point — the panel
+        # demonstrates itself instead of opening on an empty inset, and nothing
+        # moves either way.
+        #
+        # SPLIT FROM THE ABOVE 2026-08-16, when `main.py --demo` made this
+        # reachable on the hardware. Auto-play on a real arm means the six axes
+        # begin a looping move seconds after homing finishes, with the operator
+        # having confirmed nothing since Confirm J3 and no opportunity to look
+        # at the pose the arm actually came up in. The move is bounded, but
+        # "bounded" is not the same as "expected", and the first thing anybody
+        # does with a new arm pose is look at it.
+        #
+        # So on hardware the timeline arrives loaded, Loop armed, playhead at
+        # zero, and Play is the operator's.
+        self._demo_pending = demo_move and autoplay
 
         self.root = tk.Tk()
         self.root.title("CineWave Control — SIMULATION"
@@ -123,7 +140,7 @@ class CineWaveGUI:
         self.loop_btn: Optional[w.ToggleButton] = None
 
         self._build_ui()
-        if self._demo_pending:
+        if self._demo_load:
             self._load_demo_move()
         self._poll_state()
 
@@ -650,7 +667,10 @@ class CineWaveGUI:
         self.loop_btn.set(True)
         self._on_loop_toggle()
         print(f"[DEMO] Loaded {count} keyframes over "
-              f"{demo.DEMO_DURATION:.0f}s — plays once the arm reports Ready.")
+              f"{demo.DEMO_DURATION:.0f}s — "
+              + ("plays once the arm reports Ready."
+                 if self._demo_pending else
+                 "Loop is armed; press Play when the arm is Ready."))
 
     def _start_demo_move(self) -> bool:
         """Start the demo once the control loop is past homing.

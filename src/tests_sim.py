@@ -661,15 +661,22 @@ def test_surveyed_travel_binds_every_input_path():
     """A survey is the boundary the control loop enforces, by every route a
     target can reach it: playback, gamepad and the slider.
 
-    The fixture is 5.6x the placeholder config.py declares for J1, which is the
-    shape a real survey has — the declared ±4.5° is a conversion of a motor-rev
-    placeholder, not a measurement of the machine.  So this is also the check
+    The fixture is several times what config.py declares for J1, which is the
+    shape a real survey has — a survey measures the machine, where the declared
+    number is what somebody could state without one.  So this is also the check
     that a survey is genuinely *in force* rather than merely returned by
     position_range(): the joint has to be able to reach past the old declared
     limit, and has to stop at the new one.
+
+    GROWN 2026-08-16, and the assertion below is why.  J1's declared travel went
+    ±4.5° → ±10° when an operator confirmed the real swing, and the old fixture
+    (+0.075) quietly stopped being 3x it — at which point this test would still
+    have passed while barely exercising the override it exists to prove.  The
+    guard caught that, so the fixture moved rather than the guard.  Keep it
+    under sim.SIM_TRAVEL / gear_ratio = 0.15, which is the assertion after it.
     """
-    entry = _surveyed_travel(1, measured_min=-0.070, measured_max=0.080)
-    low, high = entry.limits()                      # -0.065 .. +0.075
+    entry = _surveyed_travel(1, measured_min=-0.110, measured_max=0.125)
+    low, high = entry.limits()                      # -0.105 .. +0.120
     declared_low, declared_high = config.declared_position_range(joint_def(1))
     assert high > 3 * declared_high, (
         f"fixture is not exercising the override: surveyed {high:+.5f} vs "
@@ -707,8 +714,20 @@ def test_surveyed_travel_binds_every_input_path():
         # The GUI's own slider spans position_range(), so out-of-range here
         # stands in for what can still arrive — a stale timeline, a restored
         # session, anything holding a number from before the survey.
+        #
+        # The window is SIZED FROM THE JOINT, not hardcoded. In slider mode
+        # control.py ramps the commanded target at slew_rate — 0.0125 rev/s on
+        # J1 — so arriving at the limit takes (distance / slew_rate) seconds
+        # and no shorter wait will do it. The previous fixed 6.0 s exactly fit
+        # the previous fixture (0.075 / 0.0125), which is why widening J1's
+        # declared travel broke this test twice over: once on the 3x guard
+        # above, and then again here when the larger fixture no longer fitted
+        # the window. Deriving it means the next change to either only has to
+        # be made once.
         rig.state.set_target(1, high * 10)
-        _, highest = watch(6.0, include_target=False)
+        slew = joint_def(1).get("slew_rate", config.DEFAULT_SLEW_RATE)
+        reach = abs(high - rig.joint(1).actual_rev) / slew
+        _, highest = watch(reach + 2.0, include_target=False)
         assert highest <= high + 0.02 * span(1), (
             f"J1 was driven to {highest:+.5f}, past its surveyed "
             f"position_max {high:+.5f}")

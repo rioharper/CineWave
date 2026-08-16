@@ -212,7 +212,7 @@ IK is the next real piece of work in a CineWave v2.
 | `tune.py` | Per-joint commissioning: encoder, calibration table, direction and breakaway gates, gear ratio, PID sweep. Standalone CLI. On a joint with limited travel, cap every stage with `--max-excursion DEG` and rehearse with `--sim` first. |
 | `stream.py` | Standalone camera pipeline. Not part of the arm control stack. |
 | `sim.py` | Fake `moteus` module — simulated joints, so the whole stack runs with no CAN bus. |
-| `demo.py` | The ten-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. |
+| `demo.py` | The fifteen-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. `--demo` loads it on the real arm. |
 | `tests.py` | Self-check for the hardware-free logic. |
 | `tests_sim.py` | Integration self-check: the real control loop against `sim.py`. |
 
@@ -246,25 +246,34 @@ the keys before standing next to a live arm:
 python3 src/travel.py --sim --id 1 survey   # jog, mark the ends, place zero
 ```
 
-`--sim` brings up the whole six-axis arm, not just the four joints `JOINT_DEFS`
-currently commands: the wrist joints live in `STAGED_JOINT_DEFS`, and
-`config.enable_staged_joints()` merges them in for the simulator and the test
-suites only. Nothing reaches a motor that way, and the panel is sized against
-the arm as it will be rather than as it is wired today. `--joints config` opts
-back out, which is what to dry-run before touching hardware. Moving a staged
-joint into `JOINT_DEFS` for real means measuring its hard stop first —
-`python3 homing.py --id 5 --measure` — because a guessed `hard_stop_to_center`
-drives the wrist into its own stop and calls that center.
+`--sim` brings up the whole six-axis arm — which as of 2026-08-16 is also what
+`JOINT_DEFS` commands, J4, J5 and J6 having been promoted out of
+`STAGED_JOINT_DEFS`. That list is now empty and `config.enable_staged_joints()`
+is a no-op, but both are kept: they are the mechanism for bringing an axis up in
+the simulator before it is trusted on the arm, and `--joints config` still opts
+back out to exactly the hardware set. What promoting a joint costs is written
+up in the comment above `STAGED_JOINT_DEFS`; the short version is that J4 needed
+its RAM commissioning flashed, J5 needed a decision about what it homes against
+(nothing — its travel is bounded by cables, so `needs_homing` is False and the
+homing keys are deleted outright), and J6 needed a travel number describing
+something real (it rolls indefinitely, so neither candidate was a stop).
 
-`--sim` also loads the ten-second move in `demo.py` onto the timeline and plays
-it on Loop as soon as the arm reports Ready, so the panel demonstrates itself
-instead of opening on an empty inset: eight keyframes across all six tracks,
-one of every easing curve so their shapes can be compared side by side, and the
-playhead sweeping a move the simulated joints are actually tracking. The move
-is derived from `JOINT_DEFS` at load time — comment a joint in or out and the
-demo follows — and sized against each joint's travel, velocity limit and accel
-limit, so nothing in it commands a pose or a speed the arm would refuse. The
-startup handshake is not skipped: click **Confirm J3** first, same as always.
+`--sim` also loads the fifteen-second move in `demo.py` onto the timeline and
+plays it on Loop as soon as the arm reports Ready, so the panel demonstrates
+itself instead of opening on an empty inset: eight keyframes across all six
+tracks, one of every easing curve so their shapes can be compared side by side,
+and the playhead sweeping a move the simulated joints are actually tracking. The
+move is derived from `JOINT_DEFS` at load time — comment a joint in or out and
+the demo follows — and sized against each joint's travel, velocity limit and
+accel limit, so nothing in it commands a pose or a speed the arm would refuse.
+The startup handshake is not skipped: click **Confirm J3** first, same as always.
+
+`python3 main.py --demo` loads the same move on the **real arm**. It is off by
+default and opt-in by name, where it used to be unreachable outside `--sim`
+altogether. Everything that bounds it in simulation bounds it on hardware — the
+keyframes are the same function of `JOINT_DEFS` either way — but read
+`docs/motor-commissioning.md` on J4 and J6 first: neither has ever had a
+position loop closed on it under the load it now carries.
 
 It does not model link kinematics, self-collision, CAN timing or thermal
 limits. Passing means the software is sane, not that the arm is safe to move.

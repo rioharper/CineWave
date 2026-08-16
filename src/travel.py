@@ -971,10 +971,14 @@ def _config_block(entry: JointTravel, jdef: dict) -> str:
             f'        # less a {_deg(entry.margin):.2f} deg margin at each end.'
             f'  Zero is taken from:\n'
             f'        # {entry.zero_mark}\n'
-            f'        "position_min": {low:.5f},   # joint rev '
-            f'({_deg(low):+.2f} deg)\n'
-            f'        "position_max": {high:.5f},   # joint rev '
-            f'({_deg(high):+.2f} deg)')
+            # Precision comes from config.py, which is also where the tolerance
+            # this block has to satisfy is derived from it. Hardcoding `.5f`
+            # here is what made a correct paste fail the check — see
+            # DECLARED_TRAVEL_TOLERANCE.
+            f'        "position_min": {low:.{config.DECLARED_TRAVEL_DECIMALS}f},'
+            f'   # joint rev ({_deg(low):+.2f} deg)\n'
+            f'        "position_max": {high:.{config.DECLARED_TRAVEL_DECIMALS}f},'
+            f'   # joint rev ({_deg(high):+.2f} deg)')
 
 
 # ─── CLI ─────────────────────────────────────────────────────────────────────

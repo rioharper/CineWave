@@ -117,8 +117,30 @@ JOINT_DEFS = [
         # against drag AT THE SPEED THE JOINT ACTUALLY RUNS.
         "design_torque": 60.0,    # Nm at the joint (38 Nm drag at 9 deg/s + 22 useful)
         "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
-        "position_min": -0.0125,  # joint rev (±4.5°)
-        "position_max": 0.0125,
+        # WIDENED 2026-08-16, ±4.5° → ±10°, on the OPERATOR'S CONFIRMATION that
+        # J1 has 20° of usable swing. Read the provenance carefully, because
+        # Finding 36 is about exactly this distinction:
+        #
+        #   placeholder  the ±4.5° this replaced — a unit conversion of a number
+        #                nobody ever checked against the machine
+        #   CONFIRMED    this — a person at the arm saying how far it goes
+        #   surveyed     what travel.py writes: both ends found under a torque
+        #                ceiling, with a margin taken off and a physical zero
+        #                mark recorded, so it can be re-established next power
+        #                cycle. J2 has one. J1 does not.
+        #
+        # This is the middle rung and should not be mistaken for the top one. It
+        # is good enough to open the demo up and not good enough to be the only
+        # thing between a keyframe and the structure — which on this joint it
+        # is, because §4c: J1 has no hard stop, so nothing on the machine stops
+        # an over-travel and nothing in the telemetry reports one.
+        #
+        # AND IT IS MEASURED FROM WHEREVER J1 POWERS UP. There is no survey, so
+        # control.py phase 2 rezeros in place and this window is centred on that
+        # pose, not on the joint's mechanical centre. Park J1 near the middle of
+        # its swing before launching, or ±10° points 20° off to one side.
+        "position_min": -0.02778,  # joint rev (±10°) — operator-confirmed
+        "position_max": 0.02778,
         # 2026-08-15: 0.25 -> 0.025 -> 0.1 -> 0.025, and the last move is the
         # only one made from a measurement rather than a feel.
         #
@@ -153,8 +175,26 @@ JOINT_DEFS = [
         "design_torque": 60.0,    # Nm at the joint (30 Nm static x 2.0)
         "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
         "hard_stop_to_center": 0.0,
-        "position_min": -0.01875,  # joint rev (±6.75°) — SEE NOTE BELOW
-        "position_max": 0.01875,
+        # Surveyed 2026-08-15 with `travel.py --id 2 survey`: measured
+        # -0.07480 .. +0.12311 joint rev from the zero mark,
+        # less a 1.80 deg margin at each end.  Zero is taken from:
+        # perpto J1
+        #
+        # PASTED IN 2026-08-16, which is later than it should have been. The
+        # survey has been in force since the day it was taken — position_range()
+        # prefers cal/joint-travel.json over this file — so the arm was already
+        # driving 67.65 deg while these numbers said 13.50, and startup printed
+        # travel_disagreement() on every run to say so. cal/ is gitignored, so
+        # THIS is the only place the measurement is ever reviewed, and a
+        # reviewable record nobody updates is the thing that made J1-J3's
+        # original limits placeholders in the first place.
+        #
+        # J2 is the only surveyed joint on the machine and therefore the only
+        # one that must be re-zeroed every power cycle before the arm will move
+        # at all (§9, and control.py's travel preflight):
+        #     python3 src/travel.py --id 2 zero
+        "position_min": -0.06980,   # joint rev (-25.13 deg) — SURVEYED
+        "position_max": 0.11811,    # joint rev (+42.52 deg) — SURVEYED
         "velocity_limit": 0.025,  # joint rev/s — slower, gravity-loaded joint
         "accel_limit": 0.05,      # gentler ramp to stay within torque envelope
         "slew_rate": 0.01875,     # joint rev/s — clamp how fast the target moves
@@ -172,11 +212,257 @@ JOINT_DEFS = [
         # the controller and would match a wrong ratio to a wrong ratio.
         "gear_ratio": 80.0,       # → asks 0.3125 Nm of the rotor
         "hard_stop_to_center": 0.00875,   # joint rev
-        "position_min": 0.0,      # travels one way from zero only
-        "position_max": 0.025,    # joint rev (9°)
+        # WIDENED 2026-08-16, 9° → 20°, operator-confirmed. Same provenance
+        # caveat as J1's entry above: confirmed is not surveyed, and J3 has no
+        # hard stop either.
+        #
+        # THE SIGN IS THE PART THAT CARRIES INFORMATION HERE. J3 is not resting
+        # at a neutral pose — gravity leaves it ~45° BELOW the J2 normal, and
+        # that droop is where it sits when the app takes its zero. So this
+        # travel runs one way, POSITIVE, and positive is UP: the 20° lifts the
+        # elbow back toward straight-out, against gravity, rather than dropping
+        # it further into the droop. Confirmed by the operator 2026-08-16.
+        #
+        # Which means the demo's opening pose is the drooped one and the joint
+        # climbs out of it — the arm is at its most extended in the MIDDLE of
+        # the move, not at the ends. demo._ONE_WAY_SWEEP is shaped for exactly
+        # that: depart from an end, reach the far end, return.
+        #
+        # If this sign is ever wrong the joint drives 20° further down under
+        # gravity's help, which is the one direction where the load assists the
+        # error. Worth re-confirming after any re-assembly.
+        "position_min": 0.0,      # travels one way from zero only — UP
+        "position_max": 0.05556,  # joint rev (20°) — operator-confirmed
         "velocity_limit": 0.05,   # joint rev/s
         "accel_limit": 0.1,       # joint rev/s²
         "slew_rate": 0.025,       # gravity-loaded, don't let slider outrun motor
+        "needs_homing": False,
+    },
+    {
+        "label": "J4 · Yaw",
+        "motor_id": 4,
+        "design_torque": 4.5,     # Nm at the joint (2.2 Nm static x 2.0)
+        "gear_ratio": 5.0,        # capstan stage → asks 0.90 Nm of the rotor
+        # RE-MEASURED 2026-08-16 WITH THE WRIST FITTED, four runs, seeking both
+        # stops under power at 1.2 Nm exactly as homing does. Travel is
+        # 104.48 deg, repeating to 0.60 deg -- against 123.47 deg measured the
+        # same way on 2026-08-15 with the output BARE.
+        #
+        # THE JOINT LOST 19 DEG OF TRAVEL AND NOBODY KNOWS WHY. Read the J4
+        # section of docs/motor-commissioning.md and Finding 39 before treating
+        # this as settled. Two machined hard stops do not move, so either the
+        # limiting feature is no longer the stop -- the wrist reaching structure
+        # first -- or the capstan was disturbed when the wrist went on. The
+        # measurement conditions were identical to the 2026-08-15 one (same
+        # torque, same thresholds, same speed, 26-30 C so no derating), which is
+        # what makes the difference a fact about the machine rather than about
+        # the method.
+        #
+        # A MARGIN COMES OFF, which is new on this joint. Previously
+        # position_min/max were the half-travel exactly, so the software limit
+        # sat ON the stop -- and homing stamps servopos about wherever the
+        # centring move stopped, making centering_tolerance (0.01 rev = 3.6 deg)
+        # limit-placement error one for one. J4's own section records the
+        # firmware window landing 3.02 deg PAST the positive stop because of it.
+        # 0.005 rev (1.8 deg, travel.py's default margin) off each end is the
+        # cheap fix and leaves 102.9 deg of commandable travel.
+        "position_min": -0.14012,  # joint rev (±50.4°) — measured less 1.8° margin
+        "position_max": 0.14012,
+        # CUT 2026-08-16 from 0.8 / 1.6 / 0.8, and the reason is a load change
+        # rather than a measurement. J4 was tuned with NOTHING on its output --
+        # its own section says the sweep was skipped deliberately because "J5
+        # and J6 are not fitted, so the inertia is a fraction of what this joint
+        # carries in service." The wrist is now bolted on, so kp 100 / kd 1.25
+        # (the N²=25 rescale, which that section calls "a starting point, not a
+        # tuning") is facing several times the inertia it was set against.
+        #
+        # 0.8 rev/s is 288 deg/s and was never validated at any load. What HAS
+        # been driven on this joint is 0.1 rev/s -- homing_velocity below, and
+        # the +/-5 deg commanded steps that demonstrated step 11. 0.2 is 2x
+        # that and 4x under the old ceiling. Raise it only after a loaded
+        # `tune.py --id 4 sweep`, not before.
+        "velocity_limit": 0.2,    # joint rev/s = 72°/s
+        "accel_limit": 0.4,       # joint rev/s²
+        "slew_rate": 0.2,         # joint rev/s
+        # Required whenever needs_homing is True.
+        #
+        # RE-MEASURE AFTER ANY RE-TENSION, and note what that costs: tightening
+        # this capstan moved the powered travel 135.68 -> 123.47 deg, so this
+        # number moved 6.1 deg on a job that touched no stop and no encoder.
+        #
+        # Measure it the way HOMING finds the stop -- powered, at
+        # homing_max_torque -- not by hand. The cords are compliant and the
+        # motor pushes further into a stop than a hand does, by 6.96 deg on one
+        # side and 1.12 deg on the other before tensioning. A hand-measured
+        # figure describes a stop the seek will never stop at.
+        #
+        # RE-MEASURED LOADED 2026-08-16. 0.1715 was taken with the output bare;
+        # this is four runs with the wrist on, both stops at 1.2 Nm, span
+        # halved. It moved -9.5 deg, which is 2.6x the centring tolerance and
+        # far too much to leave alone: homing seeks the negative stop, rezeros
+        # there, then centres by driving +this. At 0.1715 it would have parked
+        # 9.5 deg off centre and stamped a window reaching past the far stop.
+        #
+        # The two stops are NOT equally trustworthy, and it matters which one
+        # homing uses:
+        #
+        #   negative  -0.12913 mean, 0.15 deg over four runs  <- crisp
+        #   positive  +0.16111 mean, 0.65 deg over four runs  <- compliant
+        #
+        # homing_velocity is negative, so the seek references the CRISP stop.
+        # That is the right one and it should stay that way -- the scatter in
+        # this number is inherited from the soft positive side via the span, not
+        # from the reference homing actually uses. The 2026-08-15 session saw
+        # the same asymmetry (6.96 deg of give positive against 1.12 negative)
+        # and read it as an antagonistic pair whose cords are unequally
+        # tensioned, each direction loading a different cord. Still unresolved.
+        "hard_stop_to_center": 0.14512,  # joint rev — MEASURED LOADED, 4 runs
+        "homing_velocity": -0.1,         # joint rev/s; sign = toward the stop
+        # VALIDATED ON HARDWARE 2026-08-15, and both came down by more than 2x.
+        # Breakaway with the capstan on is 0.10-0.30 Nm at the joint, so the old
+        # 2.0 Nm threshold cleared friction by 6.7x when 2.7x is ample, and the
+        # old 3.0 Nm drive torque pressed a Dyneema cord four times harder than
+        # anything here needs. 1.2 Nm finds both stops repeatably.
+        #
+        # The floor is friction, not the design torque: a threshold under
+        # breakaway reads drive drag as a hard stop and homes to the wrong pose.
+        "homing_max_torque": 1.2,        # joint Nm — was 3.0
+        "stall_torque_threshold": 0.8,   # joint Nm — 2.7x the 0.30 Nm breakaway
+        # THE CENTRING MOVE, added here 2026-08-16, and it was a live defect
+        # rather than a tidy-up. homing.py's J4 preset has carried these since
+        # the joint was homed by hand -- and control.py does not read that
+        # preset. It builds its JointHomingConfig from THIS dict, which had no
+        # centring keys at all, so every one of them fell through to the
+        # dataclass default in homing.py:
+        #
+        #     centering_velocity_limit   2.0 joint rev/s  =  720 deg/s
+        #
+        # on a joint with 123 deg of total travel, immediately after a seek has
+        # parked it against a hard stop. The preset's own comment says exactly
+        # why that is wrong ("no speed to approach a hard stop at on a 123 deg
+        # axis") -- it just said it in the file control.py never consults.
+        #
+        # It was inert only because J4 was staged and the app therefore never
+        # homed it; promoting the joint is what arms it. This is the same
+        # config.py-vs-homing.py split that gave 0.16-vs-0.22 on this joint and
+        # the phantom stop on J6, in its third and least visible form: not two
+        # numbers that disagree, but one file holding a number the other file
+        # silently defaults past.
+        "centering_velocity_limit": 0.2,   # joint rev/s — what J4 was homed at
+        "centering_accel_limit": 0.5,      # joint rev/s²
+        "centering_max_torque": 0.8,       # joint Nm
+        "centering_tolerance": 0.01,       # joint rev (3.6°)
+        "needs_homing": True,
+    },
+    {
+        "label": "J5 · Pitch",
+        "motor_id": 5,
+        "design_torque": 4.5,
+        "gear_ratio": 5.0,
+        # +/-45°, OPERATOR-CONFIRMED 2026-08-16. Same provenance rung as J1 and
+        # J3 -- a person at the arm saying how far it goes, which is above the
+        # +/-0.175 (+/-63°) placeholder this file used to declare and below a
+        # travel.py survey. J5's real bound is its CABLES (Finding 34); there is
+        # no hard stop, so nothing on the machine stops an over-travel.
+        #
+        # NOTE WHAT THIS IS NOT: it is wider than anything J5 has been driven
+        # through. Its commissioning stamped +/-0.10 rev (+/-36°) around the
+        # hand-parked centre, and the widest it has actually moved is the
+        # +/-25° of Finding 39's discriminator. So the outer 9° at each end is
+        # confirmed by eye and unexercised by the machine -- which is fine, and
+        # is exactly why it is written down here rather than left implicit.
+        #
+        # AND IT IS MEASURED FROM WHEREVER J5 POWERS UP. No survey, no homing,
+        # so control.py phase 2 rezeros in place: this window is centred on the
+        # pose the app finds, not on the joint's mechanical centre. PARK IT AT
+        # CENTRE BY HAND IMMEDIATELY BEFORE LAUNCHING or +/-45° points 45° off
+        # to one side, into the cables.
+        #
+        # "IMMEDIATELY" IS NOT DECORATION. On 2026-08-16 J5 was found +40.6 deg
+        # from a centre it had been parked and released at earlier in the same
+        # session. The operator had moved it by hand -- confirmed, so this is
+        # not a fault and nothing is wrong with the joint. Two mechanical
+        # explanations were tested before asking and both came back negative
+        # (driving J6 hard while J5 sat unpowered moved it 0.00 deg; two J4
+        # hard-stop seeks moved it 0.01 deg), which is worth recording only
+        # because it means those two are genuinely ruled out.
+        #
+        # The operational point survives the benign explanation, and is really
+        # about the ASYMMETRY: this joint is deliberately hand-positionable --
+        # that is how it gets parked, there being no hard stop to home against
+        # -- and it is therefore equally easy to move by accident, at any time,
+        # including between parking it and launching the app. Nothing
+        # downstream can tell. It takes whatever pose it finds as zero and
+        # reports success.
+        #
+        # J2 cannot fail this way: it is surveyed, so travel.py stamps its
+        # limits into servopos at zeroing and control.py's travel preflight
+        # refuses to drive it if they are missing (§9). J5 has no such evidence.
+        #
+        # THE REAL FIX IS A SURVEY, and J5 is now eligible for one: travel.py
+        # refuses any joint with needs_homing True, which this no longer is. A
+        # survey would give J5 a physical zero mark and the same power-cycle
+        # proof J2 has. Do it at a low --max-torque; design_torque is 4.5 Nm and
+        # this joint breaks away at 0.1-0.2.
+        "position_min": -0.125,          # joint rev (±45°) — operator-confirmed
+        "position_max": 0.125,
+        # Cut from 0.8 / 1.6 / 0.8 for the same reason as J4, and here the
+        # written record is explicit: §4c says "Move it slowly, and know which
+        # knob does that... J5 was commissioned at 0.1 joint rev/s", and the
+        # commanded moves that demonstrated step 12 were +/-10 deg at exactly
+        # that. 0.8 rev/s is 288 deg/s -- 8x anything this joint has done.
+        "velocity_limit": 0.2,           # joint rev/s = 72°/s
+        "accel_limit": 0.4,              # joint rev/s²
+        "slew_rate": 0.2,                # joint rev/s
+        # FALSE, and the homing_* keys are DELIBERATELY ABSENT rather than
+        # merely unused. J5 has no hard stop -- its travel is bounded by cables
+        # (Finding 34, and §4c which used to say otherwise). The values that
+        # used to sit here were homing_max_torque 3.0 / stall_torque_threshold
+        # 2.0: never measured, inherited as the placeholder J4's were replaced
+        # from, and 2.5x the 1.2 Nm validated on J4's Dyneema. Aimed at cables.
+        #
+        # Deleting them means flipping needs_homing back to True raises a
+        # KeyError in control.py's _build_homing_config instead of quietly
+        # arming a 3.0 Nm powered seek. That is the intended failure.
+        #
+        # J5's zero therefore comes from where it is standing at startup:
+        # control.py phase 2 rezeros an unsurveyed, non-homing joint in place.
+        # PARK IT AT MECHANICAL CENTRE BY HAND BEFORE LAUNCHING -- the +/-36°
+        # above is measured from wherever the app finds it.
+        "needs_homing": False,
+    },
+    {
+        "label": "J6 · Roll",
+        "motor_id": 6,
+        # Direct drive: the rotor limit IS the joint limit, and 1.6 Nm is
+        # 94% of the mj5208 peak. There is no torque headroom here at all.
+        # It is also the one joint where joint and rotor units coincide, so
+        # nothing here changed in the conversion.
+        "design_torque": 1.6,
+        "gear_ratio": 1.0,
+        # RESOLVED 2026-08-16 by the operator: J6 ROLLS INDEFINITELY. There is
+        # no hard stop and no cable bound, which settles the disagreement
+        # recorded in the J6 section of docs/motor-commissioning.md -- config.py
+        # said +/-3.0 rev, homing.py said +/-0.875 with a full HOMING_PRESETS
+        # entry, and neither was measured. Neither was describing a real stop.
+        #
+        # So +/-3.0 rev is not a travel limit; it is a software convenience
+        # bound on a continuous axis, wide enough not to interfere and finite so
+        # a bad keyframe cannot command infinity. needs_homing stays False, and
+        # homing.py's J6 preset has been removed rather than left to look
+        # authoritative.
+        "position_min": -3.0,            # joint rev — see above, not a stop
+        "position_max": 3.0,
+        # Cut from 4.0 / 8.0 / 4.0 (1440 deg/s). J6 has never had a position
+        # loop closed on it at all -- its section records that the sweep was
+        # skipped deliberately, so kp 4 / kd 0.05 are the STOCK gains, not tuned
+        # ones. The shaft is bare, which is the one thing in this joint's favour
+        # (stock gains at least describe roughly the right inertia). 1.0 rev/s
+        # still turns a full revolution in a second, which is more roll than any
+        # demo needs.
+        "velocity_limit": 1.0,           # joint rev/s = 360°/s
+        "accel_limit": 2.0,              # joint rev/s²
+        "slew_rate": 1.0,                # joint rev/s
         "needs_homing": False,
     },
 ]
@@ -214,133 +500,39 @@ JOINT_DEFS = [
 
 # ─── Staged Joints ───────────────────────────────────────────────────────────
 #
-# The wrist joints the arm has but the hardware run does not command yet. They
-# are kept as real entries rather than a commented-out block so the simulator
-# can bring up the whole six-axis arm — which is what makes the GUI's timeline
-# and the demo move representative of the finished machine — without any of
-# this reaching a motor.
+# EMPTY AS OF 2026-08-16. J4, J5 and J6 moved up into JOINT_DEFS above, so the
+# hardware run now commands all six axes and `--sim` and the hardware set are
+# the same six joints for the first time.
 #
-# To put one on the hardware, move it into JOINT_DEFS above. J5 homes against a
-# hard stop and its hard_stop_to_center is a guess, so measure it first:
-#     python3 homing.py --id 5 --measure
-# A wrong value there drives the wrist into its stop and calls that center.
+# The list and enable_staged_joints() are kept rather than deleted: they are the
+# mechanism for bringing an axis up in the simulator before it is trusted on the
+# arm, and the next joint to be added or taken back out of service wants it.
 #
-# J4 MOVED HERE 2026-08-15, having been an active joint. It was commissioned
-# through §4 step 6 — calibrated, magnet re-seated and verified, direction
-# correct — but its capstan was not fitted, so its controller carried
-# rotor_to_output_ratio 1.0 against the 0.2 this file declares. control.py's
-# gear-ratio preflight refuses to command ANY joint while one disagrees, which
-# is the intended behaviour and which made the whole arm uncommandable for the
-# sake of an axis that has no transmission on it.
+# WHAT EACH JOINT NEEDED BEFORE IT COULD BE PROMOTED, because the next promotion
+# will want the same list:
 #
-# UPDATE 2026-08-15, later the same day: the capstan is fitted and tensioned and
-# §4 steps 7-11 are complete. Direction verified through the transmission,
-# breakaway 0.10-0.30 Nm at the joint, PID rescaled by N²=25 (kp 4 -> 100,
-# kd 0.05 -> 1.25), commanded moves tracking to 0.22-0.54 deg, travel measured
-# and homing verified to 0.96 deg of the true mechanical centre.
+#   J4 — §4 step 12. Its ratio, gains and both ceilings lived only in RAM, so a
+#        power cycle reverted rotor_to_output_ratio to the 1.0 in flash and
+#        re-armed control.py's gear-ratio preflight against the WHOLE ARM. That
+#        is what put this entry down here on 2026-08-15 and it recurred exactly
+#        as predicted. `conf write` is the gate, not the commissioning.
+#        Flash servopos NaN, never the surveyed window (§9).
 #
-# IT STAYS HERE UNTIL §4 STEP 12. Everything above is in RAM. A power cycle
-# reverts rotor_to_output_ratio to the 1.0 in flash, and moving this entry up
-# before then re-arms exactly the preflight deadlock described above — with the
-# additional charm that it would appear to work until the next time the arm is
-# switched off. `conf write` is the gate, not the commissioning.
+#   J5 — a decision about what it homes against. It has no hard stop (Finding
+#        34); needs_homing is now False and the homing_* keys are deleted
+#        outright. See its entry.
 #
-# Note when flashing: servopos must NOT go into flash (§9). Surveyed limits
-# living only in RAM is what proves a joint was zeroed on this power cycle;
-# flashing them makes that evidence permanent and therefore worthless. Set them
-# NaN before `conf write`.
+#   J6 — a travel number that describes something real. It rolls indefinitely,
+#        established by the operator 2026-08-16, so neither this file's ±3.0 rev
+#        nor homing.py's ±0.875 was a stop. See its entry.
 #
-# J5 COMMISSIONED THROUGH §4 STEP 6 on 2026-08-16 — bare motor, encoder verified
-# (4.6183 rev hand-turn span), magnet bonded and aligned to 1.71 deg of harmonic
-# content (20.5' at 5:1, against a 30' budget), direction correct, max_voltage 30
-# and max_velocity 50 written to flash. Its capstan is NOT fitted, so its
-# controller still carries rotor_to_output_ratio 1.0 in flash against the 0.2
-# below, and the preflight deadlock described above applies to it exactly as it
-# did to J4. IT STAYS HERE for the same reason.
-#
-# Two values below are still unmeasured and must not be trusted on hardware:
-# hard_stop_to_center is a guess (see above), and position_min/max are declared,
-# not surveyed. Homing measures both once the capstan is on.
-#
-# One landmine specific to J5: its controller arrived with
-# servo.pid_position.kp = 15, inherited from an unrelated project rather than
-# from the firmware default of 4. Set it to 4 BEFORE the N²=25 rescale at §4
-# step 11, or the rescale lands on 375. See docs/motor-commissioning.md §4 step 0.
+# NOT resolved by any of the above, and still true of J6: its winding resistance
+# rose 32% across four calibrations and is unexplained (Finding 32), and the §4
+# step 2 hand-turn test has never been run on it. The axis is promoted with that
+# open, deliberately and with the load off. docs/motor-commissioning.md's J6
+# section is the record; this comment is not a substitute for reading it.
 
-STAGED_JOINT_DEFS = [
-    {
-        "label": "J4 · Yaw",
-        "motor_id": 4,
-        "design_torque": 4.5,     # Nm at the joint (2.2 Nm static x 2.0)
-        "gear_ratio": 5.0,        # capstan stage → asks 0.90 Nm of the rotor
-        # MEASURED 2026-08-15 with the capstan fitted and tensioned, by seeking
-        # BOTH hard stops under power at the same 1.2 Nm and halving the span:
-        # 123.47 deg of travel, repeating to 0.4 deg across two runs. The old
-        # +/-0.26 (187 deg) was a placeholder and was never near the truth.
-        "position_min": -0.1715,  # joint rev (±61.7°)
-        "position_max": 0.1715,
-        "velocity_limit": 0.8,    # joint rev/s
-        "accel_limit": 1.6,       # joint rev/s²
-        "slew_rate": 0.8,         # joint rev/s
-        # Required whenever needs_homing is True.
-        #
-        # RE-MEASURE AFTER ANY RE-TENSION, and note what that costs: tightening
-        # this capstan moved the powered travel 135.68 -> 123.47 deg, so this
-        # number moved 6.1 deg on a job that touched no stop and no encoder.
-        #
-        # Measure it the way HOMING finds the stop -- powered, at
-        # homing_max_torque -- not by hand. The cords are compliant and the
-        # motor pushes further into a stop than a hand does, by 6.96 deg on one
-        # side and 1.12 deg on the other before tensioning. A hand-measured
-        # figure describes a stop the seek will never stop at.
-        "hard_stop_to_center": 0.1715,   # joint rev — was 0.22, never measured
-        "homing_velocity": -0.1,         # joint rev/s; sign = toward the stop
-        # VALIDATED ON HARDWARE 2026-08-15, and both came down by more than 2x.
-        # Breakaway with the capstan on is 0.10-0.30 Nm at the joint, so the old
-        # 2.0 Nm threshold cleared friction by 6.7x when 2.7x is ample, and the
-        # old 3.0 Nm drive torque pressed a Dyneema cord four times harder than
-        # anything here needs. 1.2 Nm finds both stops repeatably.
-        #
-        # The floor is friction, not the design torque: a threshold under
-        # breakaway reads drive drag as a hard stop and homes to the wrong pose.
-        "homing_max_torque": 1.2,        # joint Nm — was 3.0
-        "stall_torque_threshold": 0.8,   # joint Nm — 2.7x the 0.30 Nm breakaway
-        "needs_homing": True,
-    },
-    {
-        "label": "J5 · Pitch",
-        "motor_id": 5,
-        "design_torque": 4.5,
-        "gear_ratio": 5.0,
-        "position_min": -0.175,          # joint rev (±63°)
-        "position_max": 0.175,
-        "velocity_limit": 0.8,           # joint rev/s
-        "accel_limit": 1.6,              # joint rev/s²
-        "slew_rate": 0.8,                # joint rev/s
-        "hard_stop_to_center": -0.23,    # joint rev — measure before enabling
-        "homing_velocity": 0.1,          # joint rev/s
-        "homing_max_torque": 3.0,        # joint Nm
-        "stall_torque_threshold": 2.0,   # joint Nm
-        "needs_homing": True,
-    },
-    {
-        "label": "J6 · Roll",
-        "motor_id": 6,
-        # Direct drive: the rotor limit IS the joint limit, and 1.6 Nm is
-        # 94% of the mj5208 peak. There is no torque headroom here at all.
-        # It is also the one joint where joint and rotor units coincide, so
-        # nothing here changed in the conversion.
-        "design_torque": 1.6,
-        "gear_ratio": 1.0,
-        "hard_stop_to_center": 0.5,      # joint rev
-        "position_min": -3.0,            # joint rev
-        "position_max": 3.0,
-        "velocity_limit": 4.0,           # joint rev/s
-        "accel_limit": 8.0,              # joint rev/s²
-        "slew_rate": 4.0,                # joint rev/s
-        "needs_homing": False,
-    },
-]
+STAGED_JOINT_DEFS: list[dict] = []
 
 
 def enable_staged_joints() -> list[dict]:
@@ -353,6 +545,11 @@ def enable_staged_joints() -> list[dict]:
     Never call this on the hardware path — a staged joint's geometry has not
     been measured, and homing one against a guessed hard_stop_to_center is how
     a wrist gets driven into its own stop.
+
+    A no-op while STAGED_JOINT_DEFS is empty, which it is as of 2026-08-16, and
+    idempotent regardless: it skips any motor_id JOINT_DEFS already carries. So
+    the sim and test entry points that call it unconditionally keep working
+    whether or not anything is staged.
     """
     known = {jdef["motor_id"] for jdef in JOINT_DEFS}
     JOINT_DEFS.extend(jdef for jdef in STAGED_JOINT_DEFS
@@ -363,10 +560,21 @@ def enable_staged_joints() -> list[dict]:
 
 # J3 has no hard stop, so it cannot be homed automatically. The control loop
 # holds it where it sits and waits for the operator to place it by hand and
-# press Confirm J3; the wrist joints below stay unhomed until that happens,
+# press Confirm J3; the dependents below stay unhomed until that happens,
 # because homing them with the elbow in an unknown pose can collide.
+#
+# J5 REMOVED FROM THE DEPENDENTS 2026-08-16, and only because it no longer
+# homes at all — the gate this tuple controls sits inside control.py's homing
+# loop, which skips any joint with needs_homing False before it is ever
+# consulted. Listing J5 here was already inert; leaving it would have implied a
+# protection that was not running. J4 is the only joint that still seeks a stop.
+#
+# Note this does NOT mean J5 is safe to move with the elbow anywhere. It means
+# the elbow interlock is no longer what protects it — the operator parking it at
+# mechanical centre before launch is (see its JOINT_DEFS entry), and the arm
+# should be straight out before the wrist is commanded at all.
 MANUAL_HOME_MOTOR_ID = 3
-MANUAL_HOME_DEPENDENTS = (4, 5)
+MANUAL_HOME_DEPENDENTS = (4,)
 
 
 # ─── Control Limits ──────────────────────────────────────────────────────────
@@ -436,7 +644,31 @@ def travel_source(jdef: dict) -> str:
     return f"surveyed {entry.surveyed_at}" if entry.surveyed_at else "surveyed"
 
 
-def travel_disagreement(jdef: dict, tolerance: float = 1e-6) -> str | None:
+# How many decimal places a surveyed limit is written with when travel.py
+# prints a JOINT_DEFS block to paste in here, and the tolerance that follows
+# from it. THE TWO ARE ONE DECISION and are therefore declared together.
+#
+# They were not, and the consequence was a warning that could never be cleared.
+# travel.py printed the block at 5 dp; travel_disagreement() compared at 1e-6.
+# Rounding to 5 dp costs up to 5e-6, so a CORRECTLY pasted block still tripped
+# the check — J2's survey reads -0.069798583984375 and prints as -0.06980, and
+# the two then "disagree" by 1.4e-6 forever.
+#
+# That is worse than having no check. The whole argument for this function
+# (docs/motor-commissioning.md §9) is that drift between the survey and the
+# reviewable record must be AUDIBLE; a line that prints on every startup no
+# matter what anybody does is a line people learn to scroll past, and it takes
+# the real warning with it.
+#
+# So the tolerance is half a unit in the last printed place: two numbers that
+# agree to every digit a reader can see are in step, and anything that would
+# print differently is not.
+DECLARED_TRAVEL_DECIMALS = 5
+DECLARED_TRAVEL_TOLERANCE = 0.5 * 10 ** -DECLARED_TRAVEL_DECIMALS
+
+
+def travel_disagreement(
+        jdef: dict, tolerance: float = DECLARED_TRAVEL_TOLERANCE) -> str | None:
     """None if the survey and the declaration agree, else a message saying how.
 
     Not a fault.  The survey is in force either way — this exists so a stale

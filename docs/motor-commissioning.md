@@ -9,13 +9,53 @@ than a free flange; §4c exists because of it.  Step 13, the travel survey, is
 outstanding on all three.  **J4 is complete through §4 step 11**, capstan fitted and
 tensioned, everything still in RAM — its magnet was found bonded but misaligned
 (Finding 17), re-seated, and now carries the cleanest offset table on the machine.
-**J5 is complete through §4 step 6** and ready for its capstan.  J6 follows the same
-sequence.
+**J5 is complete through §4 step 12** — capstan fitted, commissioned with J6 hanging on it
+as its real load, and persisted to flash.  It is the first joint taken through the capstan
+stage against the load it will carry, and the first commissioned **without a hard stop to
+reference** (§4c, corrected).  **J6 has run §4 steps 0-6
+but is NOT accepted** — direction, magnet and offset table all passed and are persisted to
+flash, but its winding resistance climbed 32% across four calibrations and is unexplained
+(Finding 32), and the step 2 hand-turn test was substituted rather than run.  Steps 7-8 are
+no-ops there: it is direct drive, so the ratio is 1.0 and stays there.
 
-Three regimes now, not two.  J2 is high-friction, J3 is low-friction, and J4 is the first
+### 2026-08-16 — all six axes moved into `JOINT_DEFS`, and J4 is the gate
+
+The wrist is now **fully bolted on**, and `STAGED_JOINT_DEFS` is empty: `config.py`
+declares and `control.py` commands all six joints for the first time.  Two things that
+follow, and the first one stops the arm dead until it is done.
+
+**J4's commissioning is not in flash, and the power cycle already took it.**  §4 step 12
+was never run, so the controller is carrying `rotor_to_output_ratio` **1.0** against the
+0.2 `config.py` now declares, with `kp` 4 / `kd` 0.05 in place of the rescaled 100 / 1.25.
+That is exactly the deadlock the J4 entry predicted when it was moved down to the staged
+list on 2026-08-15 — and now that J4 is back in `JOINT_DEFS`, the gear-ratio preflight
+refuses to command **any** joint on the arm, J1-J3 included, until it is resolved.  This
+is the preflight working.  Re-apply the measured numbers, verify, then `conf write` with
+`servopos` NaN.  Nothing needs re-*tuning*; every value was measured and is recorded in
+J4's section below.
+
+**Do not use `tune.py ratio` for that re-apply.**  It sets the ratio and `servopos` in the
+same breath from arguments computed beforehand, which is precisely the Finding 25 trap —
+the ratio change moves the position reference by a whole number of rotor turns, so a
+window computed before it brackets nothing after.  Set `servopos` NaN first, set the
+ratio, read the pose back, *then* stamp.  J5's section records the sequence that works.
+
+**And J4 is no longer the joint it was tuned on.**  Its own section states the sweep was
+skipped because "J5 and J6 are not fitted, so the inertia is a fraction of what this joint
+carries in service."  They are fitted now.  `kp` 100 is an N²=25 rescale that section
+calls "a starting point, not a tuning", and it now faces the whole wrist.  Two consequences
+are open rather than closed: a loaded `sweep`, and a re-measurement of
+`hard_stop_to_center` — 0.1715 was found by driving a **bare** output into a compliant
+Dyneema stop, and "how far the motor pushes into the stop" is the entire content of that
+number.  See Finding 36 for the third consequence, which was the speed limits.
+
+Four regimes now, not two.  J2 is high-friction, J3 is low-friction, and J4 is the first
 **low-reduction** joint — where a 5:1 capstan divides encoder error by 5 instead of 80, so
-sensor quality reaches the output for the first time.  Rules calibrated on the harmonic-
-drive joints should be checked against all three axes before being carried across.
+sensor quality reaches the output for the first time.  **J6 is the limiting case: no
+reduction at all**, so encoder error reaches the output undivided and its 0.576° table
+lands at 34.6′ — the worst output-referred error on the machine, from one of its cleanest
+tables.  Rules calibrated on the harmonic-drive joints should be checked against all four
+axes before being carried across, and an accuracy budget least of all.
 
 The two tuned joints landed in different regimes, and the contrast is the most useful
 thing in this document: J2's HD-25 II breaks away at 0.26-0.32 Nm at the rotor, J3's
@@ -528,6 +568,30 @@ spec, leaving them there gives up an order of magnitude of accuracy for nothing.
 `ilimit` at or above the breakaway torque in the controller's current frame, or the
 integrator cannot reach far enough to break stiction.
 
+### What ports between joints is `ki/kp`, not `ki` — three joints agree, one does not
+
+Added 2026-08-16 after J6.  The header of this file lists "a portable `ki`" among the rules
+J2 taught that J3 then broke, and that stands — but the quantity was wrong.  Tune `ki`
+against `kp` and three of the four tuned joints land in the same place, across a 80x range
+of reduction and a 200x range of friction:
+
+| joint | reduction | `kp` | `ki` | **`ki/kp`** |
+|---|---|---|---|---|
+| J1 · Base | 80:1 | 25600 | 25000 | **0.98** |
+| J2 · Shoulder | 80:1 | 25600 | 30000 | **1.17** |
+| **J6 · Roll** | **1:1** | **4** | **4** | **1.00** |
+| J3 · Elbow | 80:1 | 12800 | 2500 | 0.20 |
+
+J6 is the strongest test of this available on the machine, because at N=1 there is no N²
+rescale to launder a wrong number through — `ki = 4` is `ki = 4` at the rotor and at the
+joint.  It was found by sweep, not by porting, and it landed on the ratio anyway.
+
+J3 remains the exception, and in the direction its regime predicts: it is the low-friction
+joint, so it has the least deadband to integrate away and reaches its spec with a fifth of
+the integral action.  **So the rule is `ki ≈ kp` unless the joint is unusually free, and
+J3 is the standing reminder to check which regime you are in before carrying anything
+across.**  `tune.py ki` prints `ki/kp` beside every point for this reason.
+
 ---
 
 ## 4c. Every procedure above assumes a flange that can turn forever
@@ -552,11 +616,36 @@ it is how the machine gets driven into its own structure.
 
 ### A soft bound is worse than a hard one, not better
 
-J4 and J5 stop against hard stops, which hold a joint that drives into them and
-which homing uses as its reference.  J1-J3 have no stop: they run out of travel
+J4 stops against a hard stop, which holds a joint that drives into it and which
+homing uses as its reference.  J1-J3 have no stop: they run out of travel
 against cable and interference, which neither hold the joint nor produce a
 reading that says the limit was reached.  **Nothing on the machine will stop a
 probe that walks too far**, and nothing in the telemetry will say it happened.
+
+#### Corrected 2026-08-16 — J5 is not in J4's category
+
+This section used to say "J4 and J5 stop against hard stops".  **J5's travel is
+bounded by its cables**, established by the operator at the machine, who also
+distinguishes it from J1-J3: it is not the cable-wrap failure those three have.
+What it is not, either, is a machined stop that can be driven into and used as a
+reference.  Two consequences, and the first is the expensive one:
+
+- **Do not run `homing.py --id 5 --measure`, or any powered stop-seek, until
+  somebody has decided what J5 homes against.**  The seek drives at
+  `homing_max_torque` until a sustained stall confirms "contact" — and both
+  `config.py:322` and `homing.py:124` still carry **3.0 Nm** for J5.  That is
+  2.5x the 1.2 Nm validated on J4's Dyneema, and it would be aimed at cables.
+  The number was never measured; it is the placeholder J4's was replaced from.
+- **Move it slowly, and know which knob does that.**  §2's `max_velocity` is
+  regen protection, not travel protection — 10 output rev/s is **3600°/s at the
+  joint**, so it will not keep anything off the cables.  Slowness has to come
+  from the commanded velocity limit.  J5 was commissioned at 0.1 joint rev/s.
+
+J5 reached step 12 without seeking a stop at all: hand-parked at its mechanical
+centre, `servopos` stamped around the parked pose, everything referenced to that.
+Its section below records the sequence.  **Step 13 as written does not apply to
+it** — `travel.py survey` and `homing.py` both want a reference this joint does
+not have.
 
 ### `--max-excursion`
 
@@ -2525,3 +2614,477 @@ wrong.  Both corrections apply here:
 7. Only then `homing.py --id 5 --measure`, which needs gains that hold before it can
    centre anything.  J4's section is explicit that the written order has this backwards.
 8. `conf write`, with `servopos` set NaN first (§9).
+
+### 2026-08-16, capstan fitted — §4 steps 7-12 complete, flashed
+
+The plan above survived contact.  It needed one structural change its own numbering
+could not have anticipated, and the change came from the operator rather than from the
+machine: **J5 has no hard stop to home against** — its travel is bounded by cables
+(§4c, corrected).  So plan step 7 (`homing.py --measure`) was not run at all, and what
+replaced it is the whole reference scheme: **park by hand at mechanical centre, stamp
+`servopos` around the parked pose, refer everything to that.**
+
+The load was J6 and nothing else — no camera payload — and the joint was mechanically
+supported throughout.  Final state, **in flash**:
+
+```
+rotor_to_output_ratio 0.2    kp 100   kd 1.25   ki 1.0 (inert)   ilimit 0
+max_velocity 10    max_current_A 35    max_voltage 30    servopos [nan, nan]
+```
+
+`servopos [-0.046869, +0.153131]` lives in RAM only, as §9 requires — ±36° about a
+hand-parked centre that reads **+0.053131 output rev** in the post-ratio frame.
+
+#### Finding 25 reproduced, at one turn instead of four
+
+| | J4 | **J5** |
+|---|---|---|
+| shift on setting the ratio | −4.000031 rotor rev | **−1.000000 rotor rev** |
+| at the joint | 288° | **72°** |
+| against total travel | 288° vs 123° — larger than the joint | 72° vs ~126° |
+
+The pose read 1.265656 rotor rev before and 0.053131 output rev after, where naive
+scaling gives 0.253131 — different by exactly one turn, with nothing touching the arm.
+**Two joints, two different integer numbers of turns**, which is the argument against
+ever carrying a `servopos` across the ratio change: the error is not a constant you can
+correct for.  Setting the window NaN first and reading the parked pose afterwards costs
+one extra command and removes the failure entirely.
+
+#### The gravity moment is 0.008 Nm, and one hold cannot measure it
+
+This joint was expected to be the first where gravity acts in the plane of motion, and
+the commissioning plan was written around a **2.2 Nm** figure inherited from J4's
+`design_torque`.  Measured, with J6 on and no payload:
+
+| | at the joint |
+|---|---|
+| **gravity moment at centre** | **−0.008 Nm** |
+| friction, as the position loop sees it at rest | 0.022 Nm |
+| the inherited placeholder | 2.2 Nm — **275x too large** |
+
+Gravity is *smaller than the joint's own friction*, so J5 holds itself, and every
+consequence derived from the placeholder — droop, `centering_max_torque` being under
+the load, `stall_torque_threshold` colliding with it — is moot at this load.  **Re-derive
+it if a camera is ever fitted**; nothing here transfers.
+
+The measurement technique matters more than the number, because the obvious method
+fails silently.  A single position hold reports **+0.0262 Nm**, which is neither gravity
+nor friction: the loop comes to rest *inside the friction deadband*, so what it supplies
+is the residual.  Approaching one target from both sides separates them, because
+**friction flips sign with the approach direction and gravity does not**:
+
+```
+from BELOW  +0.0137 Nm       from ABOVE  -0.0297 Nm
+gravity  = (below + above)/2 = -0.0080 Nm
+friction = |below - above|/2 =  0.0217 Nm
+```
+
+Both estimates of the same hold agree by a second route — holding torque +0.0262 Nm
+against `err x kp` of −0.0253 Nm, which is 3% and opposite in sign as it should be.
+**On any joint whose friction exceeds its gravity, a one-sided hold measures neither.**
+
+#### Breakaway — the freest joint on the machine, load included
+
+| | **J5** (J6 attached) | J4 (bare output) | J3, HD-17 |
+|---|---|---|---|
+| at the rotor | **0.015-0.030 Nm** | 0.020-0.060 | 0.022-0.056 |
+| at the joint | **0.1-0.2 Nm** | 0.10-0.30 | 1.76-4.48 |
+| absolute spread | **0.015 Nm** (limit 0.10) | 0.030-0.040 | 0.050 |
+| max/min | 2.00x | 2.20-3.00x | 2.55x |
+
+Cogging-dominated exactly as §5 predicted for a 5:1 capstan, so absolute spread is the
+gate and the 2.00x ratio is the scale-free artifact.  Sites spread over ±12.5° only, so
+read this with §4c's caveat: it is uniformity over *that*, not over a revolution.
+
+The result worth noting is the comparison across the load boundary — **J5 carrying J6
+reads freer than J4 carrying nothing.**  At this reduction the load contributes less than
+the scatter between probe sites.
+
+#### Direction, and why the asymmetry did not settle
+
+```
++0.150 Nm -> net +0.181 rev, mean vel +0.584 rev/s, |q| 0.69 A  [broke away during ramp]
+-0.150 Nm -> net -0.207 rev, mean vel -0.235 rev/s, |q| 0.80 A  [broke away during ramp]
+direction OK: +torque -> +position, both directions broke away
+```
+
+The gate passed, which is the safety-critical part — a capstan can be wound to invert the
+sign, and a position loop closed around an inverted joint is positive feedback.
+
+The **2.48x velocity asymmetry** is *not* comparable to the 1.14x measured bare, and
+should not be recorded as a worsening.  Both probes broke away partway up the ramp, at
+different torques, so they spent different times accelerating under different loads —
+the mean velocities are not measurements of the same thing.  §5 already says this probe
+is a direction gate and not a drag measurement.  **Finding 24's technique is still the
+open item**, and it is now cheap: the joint is commandable.
+
+#### Commanded moves — ±10° at 0.1 joint rev/s
+
+```
+  +10 deg   err -0.191 deg   torque +0.0531 Nm
+centre      err +0.103 deg   torque -0.0314 Nm
+  -10 deg   err +0.140 deg   torque -0.0394 Nm
+centre      err -0.020 deg   torque +0.0051 Nm
+```
+
+**0.02-0.19° against J4's 0.22-0.54°** through the identical rescale — because the
+residual is friction ÷ kp and J5's friction is a fraction of J4's.  Bus held 24.00 V and
+the board went 24 → 27 °C across the whole session, no fault at any point.
+
+#### The probes overshot the excursion budget by 6.3°
+
+`check` ran with `--max-excursion 25` and left the joint **31.32° from the anchor**.  This
+is J4's documented open caveat arriving on a second joint: the brake ceiling is each
+probe's own torque, which on a joint this free is barely above the friction it opposes, so
+a repositioning hop overshoots.  The budget is enforced from the pose a stage *starts* in
+and does not account for the braking overshoot that ends it.
+
+Harmless here — the joint had ~63° a side — but **it is the margin that protects a joint
+whose bound is cables**, and it should not be assumed tight.  `--probe-max` as the brake
+ceiling remains the fix J4's section proposes.
+
+#### Open on J5
+
+- **Nothing homes this joint.**  `hard_stop_to_center` is −0.23 in `config.py:320` and
+  −0.2 in `homing.py:122`, they disagree, neither was measured, and **neither can be
+  measured the way J4's was** because there is no stop to seek.  `homing_max_torque` 3.0
+  and `stall_torque_threshold` 2.0 are placeholders aimed at cables.  Decide what this
+  axis references before running anything in `homing.py` against it.
+- **Zero is not persistent.**  The reference is a hand-parked pose in RAM, so a power
+  cycle loses it and `servopos` comes back NaN by design (§9).  Re-park and re-stamp each
+  session until the question above is answered.
+- **`servo.pid_position.ki = 1.0`, and it is now in flash.**  J6's section records this as
+  that joint's step-0 anomaly; **J5 has it too and J5's step-0 table does not list it**, so
+  it was carried unnoticed.  Inert while `ilimit` is 0 — and armed the instant anybody
+  sets `ilimit`, which §4b says they should.  Set both deliberately.
+- **`ilimit` is still 0, so `ki` is inert** — the same open item J4 carries.  Unlike J4,
+  J5 has no measured reason to fix it yet: its residual is 0.02-0.19°, not 0.22-0.54°.
+- **The sweep has not been run.**  Gains are the N²=25 rescale, not a tuning.  Unlike
+  J4's deferral this one is *not* for want of representative inertia — J5 is carrying its
+  real load — so the sweep would mean something here whenever it is wanted.
+- **Finding 24's per-direction drag fit** is still the outstanding way to settle the bare
+  1.14x direction asymmetry.  Now cheap, and the reason to do it is that J5 is the joint
+  the question was raised on.
+- **J5's 5.3x harmonic content over J4** (1.710° vs 0.324°) is unchanged and unexplained.
+  It passes at 20.5′ against a 30′ budget, and the capstan is now on, so the cheap window
+  for another attempt at the board's seating has closed.
+
+---
+
+## J6 state as of writing
+
+### 2026-08-16, bare-motor stage — §4 steps 0-6 run, **step 4 unresolved**
+
+**J6 · Roll** (motor id 6, controller serial `AEYALlQwUBMgOTNO`, mj5208 + moteus r4.11,
+**direct drive, N = 1** — shaft bare).  Third joint commissioned on `can1`, and the only
+controller answering on it during this session: J4 and J5 were both off the bus, so `can1`
+was neither empty (§0) nor shared.
+
+J6 is the first joint where **no reduction stands between the encoder and the output**,
+and that changes which numbers matter.  It is also the first joint to finish the bare
+stage with a **measurement still moving**, and that is recorded here rather than smoothed
+over — see Finding 32.
+
+**Read this before treating the axis as commissioned:** its winding resistance rose 32%
+across four calibrations and has not been explained.  Everything else passed.
+
+#### Step 0 — a fifth controller, a fifth different precondition wrong
+
+| key | arrived as | action |
+|---|---|---|
+| `id.id` | **6** | none — correct |
+| `motor_position.rotor_to_output_ratio` | **1.0** | none — correct, and correct *permanently* at N=1 |
+| `servopos.position_min/max` | **nan / nan** | none — no stale window, no §7 trap |
+| `servo.max_voltage` | 46 | → **30** (§2) |
+| `servo.max_velocity` | **500** | → **50** (§2) |
+| `servo.max_current_A` | 100 | deferred — see the open items |
+| `motor.poles` | 14 | consistent with mj5208 |
+| `motor.phase_invert` | **1** | left alone — matches J1; J2-J5 are all 0 |
+| `servo.pid_position.kp` / `kd` | 4.0 / 0.05 | stock |
+| **`servo.pid_position.ki`** | **1.0** | **left alone, inert — see below** |
+| `servo.pid_position.ilimit` | 0 | stock, which is what makes `ki` inert |
+
+Found by `--dump-config` diffed against J1, which is the cheapest form of step 0 and is
+how J5's stale `kp` was found.
+
+**J6 is the fifth controller and the fifth distinct key to arrive wrong**, which retires
+any hope that this stabilises.  The new one is `ki = 1.0` where stock is 0.  It is
+*inert* — `ilimit` is 0, so the integrator cannot accumulate — and it was left in place
+deliberately, because at N=1 there is no N² rescale waiting to multiply it (the trap that
+made J5's `kp = 15` dangerous).  **It must still be set deliberately before any position
+loop closes**, because §4b's conclusion for this machine is that integral action is not
+optional, and whoever sets `ilimit` will silently arm this value.
+
+**`servo.pid_position.sign = -1` is NOT an anomaly.**  J1 carries it too, so it is the
+firmware default on this build.  Recorded because it looks exactly like the kind of thing
+step 0 is hunting and would otherwise be re-investigated on every remaining joint.
+
+#### §4 step 2 — the hand-turn test was NOT run, and what stood in for it
+
+**This is a deviation from the written sequence and is flagged as one.**  The encoder
+hand-turn test needs an operator at the shaft, and this session did not have one at the
+point the sequence calls for it.
+
+What replaced it is §4 step 4's own alternative — **calibrate twice and diff the tables
+index by index** — which the file already states is the same evidence and does not need
+history.  It is also the evidence that actually caught J1: the hand-turn test and the
+run-to-run diff both fired there, and the diff is the one that quantified it (a
+near-constant −2.15 rad displacement with the ripple shape preserved).
+
+| pair | shift | sd | ratio |
+|---|---|---|---|
+| J6 run 1→2 | **+0.0004 rad** | 0.0072 | **0.055** |
+| J6 run 2→3 | −0.0260 | 0.0202 | 1.29 |
+| J6 run 3→4 *(across the repair)* | −0.0094 | 0.0095 | 0.99 |
+| J5, best-bonded on the machine | +0.0003 | 0.0067 | 0.045 |
+| J4, rigidly bonded | −0.0022 | 0.0133 | 0.17 |
+| J1, loose magnet | −2.1514 | 0.147 | **15** |
+
+Every pair is an order of magnitude inside the 0.15 rad limit — the largest is 0.0260 rad,
+or **0.21° of mechanical movement**.  Quote the range rather than the best pair: 0.055 is
+J6's *best* ratio and it is tempting to quote alone, but 1.29 is the honest worst, and it
+is still 12x clear of J1's 15.
+
+**This substitution is not free and should not become the default.**  The diff proves the
+magnet does not *move between runs*; the hand-turn test proves the encoder *tracks the
+rotor at all*.  J1 failed both, which is why they were conflated here — but a reference
+that is rigidly attached and reading nothing would pass the diff.  Run the hand-turn test
+on J6 when someone is next at the machine; it costs 30 s and closes the one gap.
+
+#### The shipped table was healthy, and the fresh ones are healthier
+
+| table | k=1 | k=2 | total RSS | at 1:1 |
+|---|---|---|---|---|
+| J6 **shipped** | 0.1032 | 0.0264 | 0.884° | 53.0′ |
+| J6 run 2 | 0.0619 | 0.0363 | 0.602° | 36.1′ |
+| J6 run 3 | 0.0670 | 0.0205 | 0.597° | 35.8′ |
+| **J6 run 4 (live)** | **0.0611** | **0.0236** | **0.576°** | **34.6′** |
+
+Saved as `cal/j6-caltable-preexisting.json` and `cal/j6-caltable-run{2,3}.json` /
+`cal/j6-caltable-postrepair-run4.json`.
+
+Third joint in a row with a shipped table describing a different geometry, and the third
+*direction*: J4's shipped table was 52x better than its fresh runs, J5's was 4x worse,
+J6's is 1.5x worse — i.e. unremarkable.  **A shipped table is evidence about a geometry,
+not about this one**, and J6 is the case where it happened to be nearly right.  It still
+should not be restored.
+
+k=1 dominant throughout, at an amplitude sitting inside the healthy population (J3
+0.039-0.041, J2 0.112-0.118).  §8's k-diagnosis reads that as mild eccentricity, and at
+this amplitude it is not worth acting on.
+
+#### The reduction is 1, so this is the joint where §8 reaches the output undivided
+
+`motor.offset` corrects commutation, not reported position, so encoder nonlinearity passes
+straight through and only the reduction divides it.  J6 has none:
+
+| joint | total RSS | reduction | at the output |
+|---|---|---|---|
+| J1-J3 | 0.47-1.23° | 80 | 0.4-0.9′ |
+| J4 | 0.324° | 5 | 3.9′ |
+| J5 | 1.71° | 5 | 20.5′ |
+| **J6** | **0.576°** | **1** | **34.6′** |
+
+**J6 owns the third-cleanest table on the machine — behind only J4's 0.324° and J3's
+0.45°, and ahead of J2 and J5 — and still delivers the worst
+output-referred error of any joint** — 5.8x J1-J3's 6′ budget, and above J4's 30′.  That
+is not a defect and there is no re-seat that fixes it; it is the floor for a direct-drive
+axis read by a rotor-side magnetic encoder.  §8 predicted this ("check harmonics hardest
+on J4, J5 and J6") and J6 is where the prediction bites hardest.
+
+**Consequence: J6 needs its own accuracy budget, derived rather than inherited.**  The 6′
+figure carried by J1-J3 is unreachable on this axis by a factor of ~6, and nothing in
+`config.py` currently states a J6 budget at all.  Set one from 34.6′ before anything
+downstream promises better.
+
+#### Direction — correct, and one asymmetry resolved while another did not
+
+Before the phase-lead repair:
+
+```
++0.100 Nm -> net +0.565 rev, mean vel +5.788 rev/s, |q| 2.83 A
+-0.100 Nm -> net -0.561 rev, mean vel -6.415 rev/s, |q| 2.53 A
+```
+
+After it:
+
+```
++0.100 Nm -> net +0.526 rev, mean vel +5.929 rev/s, |q| 2.55 A
+-0.100 Nm -> net -0.687 rev, mean vel -6.680 rev/s, |q| 2.50 A
+direction OK: +torque -> +position, both directions broke away
+```
+
+Two asymmetries, and they behaved differently — which is what makes them separable:
+
+| | before | after | verdict |
+|---|---|---|---|
+| **current** | 1.12x | **1.02x** | **was the bad connection** |
+| speed | 1.11x | 1.13x | unchanged — the known gate artifact |
+
+The current asymmetry was flagged mid-session as a possible J1-style commutation error,
+on the reasoning that §4b's signature is torque-per-amp differing by direction.  **That
+reading was wrong and is withdrawn**: it collapsed to 1.02x when a phase lead was
+re-seated, so it was resistance in one leg, not commutation phase.
+
+The **speed** asymmetry survived the repair at 1.13x and should not be chased.  J5 reads
+1.14x and its section already explains why: a free rotor's terminal speed is set by
+windage, cogging and bearing drag, none of which this probe controls.  It is a direction
+*gate*, not a drag measurement.  J4's identical-looking 1.35x was withdrawn once
+(Finding 18's settling timer).  **Finding 24's technique is the real test** — closed-loop
+velocity at steady current across several speeds, fitted per direction — and on a
+direct-drive joint it can be run without waiting for a transmission.
+
+#### UNRESOLVED — the winding resistance rose 32% and the repair did not reverse it
+
+| | run 1 | run 2 | run 3 | run 4 *(post-repair)* |
+|---|---|---|---|---|
+| board at measurement | 23 °C | hot | 26 °C | 31 °C |
+| `motor.resistance_ohm` | 47.46 mΩ | 51.00 | 57.40 | **62.63** |
+| step | — | +7.5% | +12.6% | +9.1% |
+| `fit_metric` | 17.37 | 19.45 | 20.84 | 21.62 |
+| `Kv` | 312.06 | 308.38 | 302.52 | 308.27 |
+
+Two real faults were found and fixed during this session — **a loose motor phase lead**
+(§1, Finding 31's fault, and the re-seat measurably improved the current asymmetry above)
+and **a loose screw fouling the rotor**, which is what made an aborted calibration look
+wrong in motion.  Neither turned the resistance trend around.
+
+What is *not* the explanation:
+
+- **Temperature, on the internal ordering.**  Run 3 was measured on a **cooler** board
+  than run 2 and read **12.6% higher**.  Explaining run 4 thermally needs an 81 °C winding
+  rise behind a board reading 31 °C, on a controller bolted to the motor.
+- **Anything geometric.**  Across all four runs — spanning a phase-lead rework and a
+  foreign object in the rotor — the offset table reproduces to ~4% (0.602 / 0.597 /
+  0.576°) and every run-to-run shift is an order of magnitude inside the limit.  Magnet,
+  air gap, sensor and mechanics are all reproducing.  **The only quantity on this motor
+  that will not reproduce is the resistance of the winding path.**
+
+The honest caveat, which is §9's own: the board thermometer is a lagging proxy on a
+different component, `servo.enable_motor_temperature` is 0 and
+`servo.motor_fault_temperature` is `nan`, so **no winding thermistor is fitted on any
+joint here.**  A high board reading is evidence; a low one is not reassurance.  Which is
+exactly why the next measurement must not come from the controller.
+
+**Next measurement — a multimeter, off the controller.**  Disconnect the three phase
+leads at the r4.11 and measure the three phase-to-phase pairs:
+
+- all three equal → wiring is fine, and the fault is in the winding or the controller's
+  sense path — a different repair, and worth knowing before more current goes through it
+- two pairs high and equal, one normal → the leg common to the two high pairs is the bad
+  one
+
+~50 mΩ is at the floor of a handheld meter and probe lead resistance is comparable, so
+short the probes first and subtract, keep probe pressure and placement identical across
+all three, and **read the ratio between the three pairs, not the absolute values.**  A bad
+leg stands out as a ratio even when every absolute figure is suspect.  Worth checking the
+conductor as well as the connector: progressively breaking strands in a partly-severed
+lead produce exactly this signature — a monotonic climb a re-seat does not reverse, each
+run's vibration costing a few more.
+
+#### Current state, in flash
+
+```
+rotor_to_output_ratio 1.0       servopos [nan, nan]
+Kv 308.27   resistance 0.0626   fit_metric 21.62   poles 14   phase_invert 1
+max_voltage 30                  max_velocity 50    max_current_A 100
+pid_position kp 4  kd 0.05  ki 1.0 (NON-STOCK, inert while ilimit 0)
+harmonic content 0.576 deg mech (k=1 0.0611, k=2 0.0236) = 34.6' at 1:1
+```
+
+`conf write` run 2026-08-16 with `servopos` NaN, as §9 requires — flash must not carry a
+zeroed window, or the preflight's evidence becomes worthless.
+
+**§4 steps 0-6 are run and steps 7-8 are no-ops on this joint** — there is no transmission
+to attach and the ratio is already 1.0 and stays there.  **The axis is not accepted**: step
+4's resistance check is unresolved, and step 2 was substituted rather than run.
+
+This was persisted deliberately while the resistance question is open, because J6 is not
+scheduled to carry load for some time.  **That decision is what makes the flagging matter**
+— the controller now looks fully commissioned to anything that reads it, and only this
+section and Finding 32 say otherwise.
+
+#### Open on J6
+
+- **Winding resistance, +32% and unexplained.**  The blocker.  Off-controller phase-pair
+  measurement above.  Until it reproduces, **the resistance diagnostic that found J5's
+  fault cannot be used on this motor at all** — there is no baseline scatter to compare
+  against, only a trend.
+- **The hand-turn test (§4 step 2) has never been run on this motor.**  30 s, needs hands.
+- ~~**`config.py` and `homing.py` disagree about J6, the way they did about J4.**~~
+  **CLOSED 2026-08-16, and not by a measurement — by the observation that there was
+  nothing to measure.**  The operator established that **J6 rolls indefinitely**: there is
+  no hard stop and no cable bound on this axis.
+
+  | | `config.py` | `homing.py` | |
+  |---|---|---|---|
+  | `hard_stop_to_center` | 0.5 | **0.8** (`TODO: measure`) | neither — no stop exists |
+  | `position_min/max` | **±3.0 rev** (±1080°) | **±0.875 rev** (±315°) | neither — not a travel limit |
+  | homes? | `needs_homing: False` | a full `HOMING_PRESETS` entry | **`config.py` was right** |
+
+  The 3.4x disagreement was never two estimates of one quantity; it was two descriptions
+  of a stop that is not there, which is why neither could be reconciled with the other and
+  why "resolve by measurement" was the wrong instruction.  `homing.py`'s J6 preset has been
+  **deleted** — a seek would have run to the 15 s `homing_timeout` — and `config.py`'s
+  ±3.0 rev is retained but re-labelled as what it actually is: a finite software bound on a
+  continuous axis, not a travel limit.  J5's preset went with it, for the related reason
+  that its stop is cables (Finding 34).
+
+  **The generalisation worth keeping** is that J4's 0.16-vs-0.22 and this look identical
+  from inside the codebase and are not the same defect.  J4's was two guesses at a real
+  number, and a measurement settled it.  This was two guesses at a number that does not
+  exist, and only a fact about the machine could settle it.  A disagreement between two
+  files is evidence that at least one is wrong — it is not evidence that either is
+  *about* something.
+- **`servo.max_current_A` is still the stock 100 A.**  J6's 1.6 Nm design torque needs
+  ~56 A at Kt 0.0284 with no reduction to help — 94% of the mj5208's peak, and ~160 W into
+  the windings at that current.  J5 deferred this cap to when the load goes on; J6 is the
+  joint where the number is genuinely tight rather than merely generous, and it should be
+  set with the resistance question closed, not before.
+- ~~**`servo.pid_position.ki = 1.0` is armed the moment somebody sets `ilimit`.**~~
+  **CLOSED 2026-08-16 — `ki 4.0` / `ilimit 0.3`, measured and written to flash.**
+
+  The deadband was real.  A commanded +90° move at stock gains stopped **11.5° short** and
+  stayed there; residual 0.0319 rev × `kp` 4 = **0.128 Nm**, which is `BARE_PROBE_TORQUE`
+  to within the reading (§5's "mj5208 cogging is not reliably escaped below 0.10 Nm").
+  That is §4b's `sse = friction / kp` on the one joint where friction is pure cogging and
+  there is no reduction to divide it.
+
+  **One reading was not the measurement, though, and it read high.**  A proper sweep — four
+  repeats per point, sign alternating — puts the ki=0 resting error at **218′ (3.64°) over
+  a range of 81–365′**.  The 11.5° was a single sample at one landing point, and cogging
+  residual depends on where in the electrical cycle the joint happens to stop.  Quote the
+  distribution.
+
+  | `ki` | `ki/kp` | resting | overshoot | rise |
+  |---|---|---|---|---|
+  | 0 | 0 | 218.22′ | 0.00% | 0.040 s |
+  | **1** *(what was in flash)* | 0.25 | 109.37′ | 0.00% | 0.952 s |
+  | **4 — chosen** | **1.00** | **9.38′** | **0.71%** | 0.307 s |
+  | 8 | 2.00 | 25.68′ | 1.85% | 0.176 s |
+  | 16 | 4.00 | 27.65′ | 4.95% | 0.095 s |
+
+  **This is a true optimum, not a plateau, and that differs from J1.**  §4b records J1
+  improving to 0.68′ at ki=30000 and then flattening — no penalty for more.  Here the
+  resting error gets *worse* above `ki/kp` = 1, because the integrator overshoots the
+  deadband and settles on its far side; the overshoot column climbs monotonically while the
+  resting error turns around.  On a cogging-dominated joint the integrator can escape the
+  detent it is in and fall into the next one.
+
+  `ilimit` 0.3 Nm is 2.3x the measured 0.128 Nm cogging — the same ~2x margin J3 carries
+  over its breakaway — and 19% of J6's 1.6 Nm design torque, so a wound-up integrator
+  cannot do much even on a free shaft.
+
+  **Confirmed at scale afterwards, because the sweep's ±0.1 rev steps are not the
+  demo's moves.**  A 12 s hold converges to **+0.3° (18′) in about 4 s** and holds there
+  with the integrator torque decaying from 0.084 to 0.036 Nm.  Shorter holds catch it
+  mid-convergence — 3 s readings scattered 0.1–1.9° — which is worth knowing before
+  concluding the gain is wrong: **the integrator ramps at `ki × error`, so it slows down as
+  it succeeds.**  Against 3.64° at ki=0, the settled figure is a 12x improvement.
+- **J6 has no stated accuracy budget**, and it cannot inherit J1-J3's 6′.  Derive one from
+  the 34.6′ above.
+- **The sweep has not been run, deliberately.**  Nothing is attached to the shaft, so the
+  inertia is a fraction of what the roll axis carries in service and any gains measured now
+  describe a bare rotor — J4's section makes the same call.  At N=1 the gains carry over
+  unchanged (§3), so there is no rescale to get wrong; there is simply nothing yet to tune
+  against.

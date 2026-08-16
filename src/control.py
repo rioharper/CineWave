@@ -207,6 +207,7 @@ def _build_homing_config(jdef: dict) -> JointHomingConfig:
             f"`python3 homing.py --id {jdef['motor_id']} --measure`"
         )
     position_min, position_max = position_range(jdef)
+    defaults = JointHomingConfig(motor_id=0, hard_stop_to_center=0.0)
     return JointHomingConfig(
         motor_id=jdef["motor_id"],
         hard_stop_to_center=jdef["hard_stop_to_center"],
@@ -214,6 +215,26 @@ def _build_homing_config(jdef: dict) -> JointHomingConfig:
         homing_velocity=jdef.get("homing_velocity", -0.5),
         homing_max_torque=jdef.get("homing_max_torque", 0.15),
         stall_torque_threshold=jdef.get("stall_torque_threshold", 0.10),
+        # The centring move is half of homing and used to be entirely absent
+        # from this call, so every centring parameter fell through to
+        # JointHomingConfig's own defaults — which are bench values for a joint
+        # that can spin freely, not for one that has just been driven into a
+        # hard stop. On J4 that meant approaching at 2.0 joint rev/s (720°/s)
+        # on a 123° axis, while homing.py's J4 preset sat next to it carrying
+        # the 0.2 rev/s the joint was actually homed at. control.py has never
+        # read that preset; JOINT_DEFS is its only source.
+        #
+        # Defaulted against the dataclass rather than against literals repeated
+        # here, so a joint that declares nothing keeps exactly the old
+        # behaviour and the two files cannot drift apart again.
+        centering_velocity_limit=jdef.get(
+            "centering_velocity_limit", defaults.centering_velocity_limit),
+        centering_accel_limit=jdef.get(
+            "centering_accel_limit", defaults.centering_accel_limit),
+        centering_max_torque=jdef.get(
+            "centering_max_torque", defaults.centering_max_torque),
+        centering_tolerance=jdef.get(
+            "centering_tolerance", defaults.centering_tolerance),
         position_min=position_min,
         position_max=position_max,
     )

@@ -3,6 +3,7 @@
 main.py — CineWave entry point.
 
     python3 main.py            drive the real arm over CAN-FD
+    python3 main.py --demo     ... with the canned move loaded on the timeline
     python3 main.py --sim      drive a simulated arm; no bus, nothing moves
     python3 main.py --sim --no-demo         ... with an empty timeline
     python3 main.py --sim --joints config   ... with only the joints the
@@ -32,19 +33,40 @@ def main():
     parser.add_argument(
         "--no-demo", action="store_true",
         help="with --sim, open on an empty timeline instead of loading the "
-             "10 s demo move from demo.py",
+             "demo move from demo.py",
+    )
+    parser.add_argument(
+        "--demo", action="store_true",
+        help="load the demo move on the HARDWARE timeline. Off by default and "
+             "opt-in on purpose: this drives real joints. Redundant with "
+             "--sim, which already loads it.",
     )
     parser.add_argument(
         "--joints", choices=("all", "config"), default="all",
-        help="with --sim: 'all' (default) brings up all six axes, including "
-             "the staged wrist joints; 'config' brings up exactly what "
-             "JOINT_DEFS enables, i.e. what a hardware run would command",
+        help="with --sim: 'all' (default) brings up JOINT_DEFS plus anything "
+             "still in STAGED_JOINT_DEFS; 'config' brings up exactly what "
+             "JOINT_DEFS enables, i.e. what a hardware run would command. "
+             "Nothing is staged as of 2026-08-16, so the two agree at six "
+             "axes — they diverge again the next time a joint is staged",
     )
     args = parser.parse_args()
 
-    # The demo drives real joints through the ordinary playback path, so it is
-    # tied to --sim and cannot be turned on for the hardware.
-    demo_move = args.sim and not args.no_demo
+    # The demo drives real joints through the ordinary playback path. It used
+    # to be tied to --sim and unreachable on the hardware outright; it is now
+    # reachable, but only by asking for it by name.
+    #
+    # The asymmetry in the defaults is deliberate. Under --sim the demo is what
+    # makes the timeline panel show anything at all, so it is on unless
+    # --no-demo. On the hardware it moves six axes without further confirmation
+    # the moment playback starts, so nothing but --demo turns it on, and a
+    # mistyped flag leaves you with an empty timeline rather than a moving arm.
+    #
+    # Every keyframe is still built from JOINT_DEFS and clamped to each joint's
+    # travel and velocity limit (demo.py, and test_demo_move asserts it), so
+    # this cannot command a joint past a limit. What it can do is command every
+    # limit at once, which on a machine where J4 and J6 have never had a loaded
+    # position loop closed on them is the part that wants a deliberate flag.
+    demo_move = (args.sim and not args.no_demo) or args.demo
 
     if args.sim:
         import sim
@@ -80,7 +102,9 @@ def main():
     control_thread = start_control_thread(state)
     start_gamepad_thread(state)   # daemon; dies with the process
 
-    CineWaveGUI(state, demo_move=demo_move).run()
+    # autoplay only under --sim: on the hardware the move arrives loaded and
+    # Loop-armed, and the operator presses Play. See CineWaveGUI.__init__.
+    CineWaveGUI(state, demo_move=demo_move, autoplay=args.sim).run()
 
     # GUI closed — _on_close already requested shutdown, but repeat it in
     # case mainloop exited some other way, then wait for the control loop

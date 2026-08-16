@@ -215,6 +215,40 @@ def test_joint_config():
                 f"{label}: homing asks {drive / jdef['gear_ratio']:.2f} Nm of "
                 f"the rotor, motor peaks at {MOTOR_PEAK_TORQUE}")
 
+            # The CENTRING half of homing has to be declared here too, because
+            # control.py builds its JointHomingConfig from this dict alone and
+            # anything absent falls through to a JointHomingConfig default —
+            # bench values for a joint that can spin freely, which is the one
+            # thing a joint parked against a hard stop is not. J4 sat with
+            # centering_velocity_limit defaulting to 2.0 joint rev/s (720°/s on
+            # a 123° axis) while homing.py's preset held the 0.2 it was really
+            # homed at, and nothing failed, because a silent default is not a
+            # disagreement anything compares.
+            #
+            # Absence is the bug, so absence is what this checks — a declared
+            # value is the author's, however it was arrived at.
+            for key in ("centering_velocity_limit", "centering_accel_limit",
+                        "centering_max_torque", "centering_tolerance"):
+                assert key in jdef, (
+                    f"{label}: homes, so it must declare {key} explicitly. "
+                    f"control.py reads JOINT_DEFS and nothing else; leaving "
+                    f"this out silently centres the joint at homing.py's "
+                    f"dataclass default, not at whatever it was homed with")
+
+            # Centring must approach the stop no faster than the seek left it,
+            # which is the invariant the J4 preset's comment argues for in
+            # prose. A centring move that outruns the seek arrives at the stop
+            # carrying momentum the seek was tuned to avoid.
+            assert (jdef["centering_velocity_limit"]
+                    <= jdef.get("velocity_limit", DEFAULT_VELOCITY_LIMIT)), (
+                f"{label}: centres at {jdef['centering_velocity_limit']} "
+                f"rev/s, above its own "
+                f"{jdef.get('velocity_limit', DEFAULT_VELOCITY_LIMIT)} rev/s "
+                f"velocity_limit")
+            assert jdef["centering_max_torque"] <= drive, (
+                f"{label}: centres at {jdef['centering_max_torque']} Nm, above "
+                f"the {drive} Nm it drives into the stop with")
+
 
 def _travel(**overrides) -> JointTravel:
     """A plausible J1 survey: 54° of travel with zero near the middle."""
@@ -307,6 +341,40 @@ def test_travel_roundtrip_and_override(tmp="_travel_roundtrip.json"):
         agreeing = dict(jdef)
         agreeing["position_min"], agreeing["position_max"] = entry.limits()
         assert travel_disagreement(agreeing) is None
+
+        # ...INCLUDING when it agrees only to the precision travel.py prints,
+        # which is the case that actually happens. Nobody transcribes a float
+        # to 15 significant figures; they paste the block `travel.py show`
+        # emits, which is rounded to DECLARED_TRAVEL_DECIMALS.
+        #
+        # The assertion above used entry.limits() exactly and so could never
+        # fail, which is why this went unnoticed on the machine: travel.py
+        # printed at 5 dp, travel_disagreement() compared at 1e-6, and rounding
+        # to 5 dp costs up to 5e-6. J2's real survey (-0.069798583984375, which
+        # prints as -0.06980) therefore "disagreed" with a correctly pasted
+        # block by 1.4e-6 on every single startup.
+        #
+        # A warning nothing can clear is a warning that gets ignored, and it
+        # takes the genuine one down with it — so the tolerance is now derived
+        # from the printed precision, and this is what holds the two together.
+        printed = _travel(motor_id=1, measured_min=-0.074798583984375,
+                          measured_max=0.12310791015625, margin=0.005)
+        calibration.save(printed)
+        exact_low, exact_high = printed.limits()
+        decimals = config.DECLARED_TRAVEL_DECIMALS
+        as_pasted = dict(jdef)
+        as_pasted["position_min"] = round(exact_low, decimals)
+        as_pasted["position_max"] = round(exact_high, decimals)
+        assert (as_pasted["position_min"], as_pasted["position_max"]) != (
+            exact_low, exact_high), (
+            "vacuous: pick a survey with more precision than it prints")
+        assert travel_disagreement(as_pasted) is None, travel_disagreement(as_pasted)
+
+        # And it must still catch a real edit — one printed place is a
+        # disagreement, because it is one a reader can see.
+        stale = dict(as_pasted)
+        stale["position_max"] = round(exact_high + 10 ** -decimals, decimals)
+        assert travel_disagreement(stale) is not None
     finally:
         calibration.set_path(saved_path)
         calibration.reload()
