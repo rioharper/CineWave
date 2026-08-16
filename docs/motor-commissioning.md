@@ -325,6 +325,85 @@ exactly this reason.  §5's older "a couple of Nm at the output" heuristic impli
 0.025 Nm at the rotor, which no size-25 drive will meet, and it is what made a healthy
 J1 look like it was binding for most of a session.
 
+### Breakaway is the floor, not the cost — an HD-25 II's drag climbs with speed
+
+Measured 2026-08-15 on J1 and J2, both bare flanges, closed-loop velocity, steady
+current at each speed:
+
+| output speed | J1 | J2 |
+|---|---|---|
+| 5.5°/s | 32 Nm | 30 Nm |
+| ~11°/s | 41 Nm | 38 Nm |
+| 21.8°/s | 54 Nm | 51 Nm |
+| ~44°/s | 68 Nm | 70 Nm |
+
+`T ≈ 30 + 0.9 × (deg/s)` at the joint, and **the two joints agree within 5% at
+every point** — so this is the drive's own characteristic, not a fault on
+either.  Extrapolated to zero speed it gives 30 Nm, which is the same thing
+§4b's breakaway probes measure (J2 21-26, J1 24-32).
+
+**Breakaway therefore tells you the intercept and nothing about the slope.**
+That matters because every torque budget on this machine was set against
+breakaway:
+
+| this joint runs at | drag | left of a 60 Nm design torque |
+|---|---|---|
+| 9°/s (J1, J2) | 38 Nm | 22 Nm |
+| 18°/s | 47 Nm | 13 Nm |
+| **36°/s** | **63 Nm** | **nothing — drag exceeds the budget** |
+
+J1 was briefly configured at 36°/s during its travel survey and was running
+with no torque margin at all, which is what made the jog hitchy and drew
+30 A.  **Budget against drag at the speed the joint actually runs**, and treat
+a velocity limit as a torque decision rather than only a speed one.
+
+The measurement needs no disassembly: command a constant velocity, read steady
+current, multiply by Kt (0.0284 Nm/A here) and by N.  Do it under 48 °C or the
+controller's own derating (§ below) confounds it.
+
+### J1 is direction-asymmetric where J2 is not, and only in the speed term
+
+Same measurement, both directions, J1 bare flange:
+
+| output speed | + | − | ratio |
+|---|---|---|---|
+| 2.2°/s | 25.1 Nm | 28.1 Nm | 1.12x |
+| 4.5°/s | 31.7 | 36.4 | 1.15x |
+| 9.0°/s | 41.4 | 49.9 | 1.21x |
+| 18.0°/s | 54.4 | 67.8 | **1.25x** |
+
+J2 is symmetric to 1.02-1.05x at every one of these speeds.  Fitting each J1
+direction separately is what makes it diagnosable:
+
+```
+  +   T = 22.9 + 1.806 x (deg/s)
+  -   T = 24.8 + 2.464 x (deg/s)
+
+  intercept  1.08x  -- near symmetric, and both match J2's 21-26 Nm breakaway
+  slope      1.36x  -- the anomaly
+```
+
+**The static term is normal and symmetric; the speed-dependent term is 36%
+higher in one direction.**  That rules out the mechanical explanations, because
+grease and preload are direction-blind — they do not care which way the output
+turns.  A loss that scales with speed *and* reverses with direction is what a
+**commutation phase error** does: torque per amp goes as `cos(delta -+ phi_lag)`
+with the lag growing with speed, so a fixed offset costs in one direction and
+pays in the other.
+
+Worth recording alongside it: **J1 is the only joint carrying
+`motor.phase_invert = 1`** — J2, J3 and J4 are all 0 — and it is the only joint
+showing this.  §1 records that flag as "not a fault, just a different winding
+order", which may need revisiting.
+
+The cost is real at operating speed.  Against a 60 Nm design torque at 9°/s,
+J1 has **19 Nm of useful torque one way and 10 Nm the other.**
+
+The non-invasive test is §7's technique: shift all 64 `motor.offset.N` by a
+small angle **in RAM** and re-measure the asymmetry.  If a shift flattens it the
+cause is commutation and the repair is a bare recalibration (§1); if no shift
+helps, it is mechanical after all and lives in the drive.
+
 ### Two consequences for tuning
 
 **`maximum_torque` must clear breakaway or nothing moves at all.**  A sweep at

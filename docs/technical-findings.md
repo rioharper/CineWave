@@ -1177,6 +1177,69 @@ next actions.
 
 ---
 
+## Finding 23 — Three ways to command a moteus and measure nothing
+
+Characterising J1's friction with the arm off produced three confident, wrong answers in
+a row before it produced a right one.  All three look like a mechanical result.
+
+### 1. A command loop at 10 Hz drops the controller into timeout
+
+`servo.default_timeout_s` is **0.100**.  A diagnostic loop sleeping 0.1 s sits exactly on
+that boundary, and the controller keeps falling into **mode 11** — timeout — where it
+drives nothing at all:
+
+```
+commanding 0.60 Nm rotor = 48 Nm joint
+  t=0.5s mode 11 fault 0  |q| 0.00 A  torque 0.00  dpos +1.285 deg
+```
+
+Zero current against a 48 Nm command reads exactly like §7's "no torque is reaching the
+motor", which sends you looking at commutation.  The fault register is clean, because
+nothing is faulted.  **Check the MODE, not just the fault** — 10 is position, 11 is
+timeout, and only one of them is driving.  Sample at 100 Hz and the same command draws
+21 A.
+
+### 2. A closed-loop torque trace is flat when `ilimit` equals the ceiling
+
+Sweeping J1 through an output revolution under position control gave 44.92, 44.98, 44.95,
+44.96, 45.01, 45.02 … Nm across every one of eighteen bins.  Perfect uniformity, and
+meaningless: `ilimit` was 45 and `--max-torque` was 45, so the integrator winds to a limit
+that **is** the ceiling and the reported torque is the ceiling everywhere by construction.
+
+A trace that is flat at exactly the ceiling is describing the instrument.  Measure friction
+the other way round — fixed torque in, **velocity** out — where nothing regulates and
+nothing can saturate.
+
+### 3. `velocity=0` open loop self-limits once the joint is free enough to move
+
+`_open_loop` commands `position=NaN, velocity=0, kp_scale=0, kd_scale=0` plus a feedforward
+torque.  On J1 with the arm attached that produced sustained rotation — 0.779 rev under
+0.50 Nm.  On the same joint with the arm removed it moved 2 degrees, peaked at 21 A, and
+collapsed to 1.4 A while still commanding 48 Nm, at a flat 38 °C with no fault and no
+derate.
+
+Commanding a non-zero velocity instead moved 62 degrees at a sustained 25 A.
+
+So the probe is trustworthy on a joint that cannot run away and quietly self-limits on one
+that can — which is precisely backwards from where you would expect a friction measurement
+to be reliable, and it is invisible because the reading it produces (little motion, low
+current) is a perfectly plausible mechanical result.
+
+### What they have in common
+
+Each failure produced a number that was *lower* than the truth, in a direction that looks
+like the mechanism being fine or being stuck — never like an instrument fault.  The
+discriminator in all three was the same: **an implied torque constant.**  Commanded torque
+over measured current came out 0.0283 / 0.0285 / 0.0283 Nm/A once the loop ran fast enough,
+and any reading that does not reproduce that constant is not measuring the motor.
+
+**Takeaway:** when a measurement disagrees with a previous one, check that the instrument
+is still in the regime it was calibrated in. The arm coming off changed the plant from
+"cannot move" to "can", and three separate tools that had been correct all session stopped
+being correct at that boundary without saying so.
+
+---
+
 ## Running log
 
 | Date | Event |

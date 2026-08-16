@@ -116,7 +116,16 @@ STEP_MAX = 0.05      # 18 deg per keypress
 # without this the target sprints away and the joint spends the rest of the
 # session chasing it — and, worse, a mark taken while that gap is open records
 # a pose the joint never reached.
-LEAD_SECONDS = 0.4
+# 0.4 s was fine until J1 had to be slowed to 0.025 rev/s for its drag: the
+# clamp is LEAD_SECONDS x velocity_limit, so that gave a 3.6 deg lead, under
+# three jog steps, and holding a key stuttered against "let the joint catch up"
+# rather than jogging. The first response was to raise the joint's speed, which
+# fixed the stutter and put the joint above its own design torque in drag.
+#
+# The clamp is what should have moved. What it exists to prevent is a mark
+# taken while the target is sprinting ahead of the joint, and 1.5 s of travel
+# still bounds that to something an operator can see on the readout.
+LEAD_SECONDS = 1.5
 LEAD_STEPS = 4       # ...but never tighter than a few steps, or fine jogging
                      # on a slow joint refuses its own keypresses
 

@@ -106,36 +106,45 @@ JOINT_DEFS = [
         # ON TOP of useful torque, and on a base yaw axis it is the dominant
         # term because gravity contributes almost nothing about a vertical
         # axis. 60 Nm asks 0.75 Nm of the rotor, 44% of the mj5208's 1.7 Nm
-        # peak, and leaves a usable gain window of about 1.9x against
-        # breakaway -- close to the 2.2x J2 tuned in.
-        "design_torque": 60.0,    # Nm at the joint (30 Nm friction + 30 useful)
+        # peak.
+        #
+        # The split depends on SPEED, which is the part that is easy to get
+        # wrong. Drag is 30 Nm at rest but 38 Nm at this joint's 9 deg/s and
+        # 63 Nm at 36 deg/s -- so "30 friction + 30 useful" is only true
+        # standing still. At the configured velocity_limit it is 38 + 22, and
+        # at 36 deg/s there is nothing left at all. J2 measures the same curve,
+        # so this is the HD-25 II's own characteristic and not a fault: budget
+        # against drag AT THE SPEED THE JOINT ACTUALLY RUNS.
+        "design_torque": 60.0,    # Nm at the joint (38 Nm drag at 9 deg/s + 22 useful)
         "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
         "position_min": -0.0125,  # joint rev (±4.5°)
         "position_max": 0.0125,
-        # 2026-08-15: 0.25 (90°/s) -> 0.025 -> 0.1. The 0.025 was a bad middle
-        # step and the reason is worth keeping, because it is not obvious from
-        # the number: travel.py's lead clamp is LEAD_SECONDS x velocity_limit,
-        # so slowing the joint also shortens how far the commanded target may
-        # lead it. At 0.025 that is 3.6°, barely two jog steps, and holding a
-        # key stutters against "let the joint catch up" instead of jogging.
+        # 2026-08-15: 0.25 -> 0.025 -> 0.1 -> 0.025, and the last move is the
+        # only one made from a measurement rather than a feel.
         #
-        # A velocity limit is therefore not only a speed — on this joint it
-        # also sets how usable manual jogging is. 0.1 gives a 14.4° lead, which
-        # holds a smooth jog, and 36°/s is still well under the 90°/s this
-        # started at.
+        # J1's drag is strongly SPEED-DEPENDENT, which nothing else on this
+        # machine is. Measured on a bare flange:
         #
-        # J2 and J3 are slower because they are gravity-loaded. The base is not:
-        # gravity contributes almost nothing about a vertical axis, which is the
-        # same fact that made friction the dominant term in its design torque.
+        #     5.5 deg/s -> 32 Nm      21.8 deg/s -> 54 Nm
+        #    11.0 deg/s -> 41 Nm      43.9 deg/s -> 68 Nm
         #
-        # REVISIT once the survey has measured the real travel — that number is
-        # what should set this, and until it exists any value here is a guess.
-        "velocity_limit": 0.1,    # joint rev/s = 36°/s
+        #    fit: T = 30.2 + 0.905 * (deg/s)
+        #
+        # The 30 Nm intercept is ordinary — J2's breakaway is 21-26 Nm and J1's
+        # own direct probes were 24-32. The SLOPE is the anomaly, and at
+        # 0.1 rev/s (36 deg/s) it puts drag at 62.8 Nm, ABOVE this joint's 60 Nm
+        # design torque. The joint was running with no torque margin at all,
+        # which is what made the survey hitchy and hot.
+        #
+        # 0.025 rev/s puts drag at 38 Nm, leaving a real margin. It is a
+        # workaround: the drag itself points at grease (viscous loss rises with
+        # speed; preload does not), and if that is fixed this can go back up.
+        "velocity_limit": 0.025,  # joint rev/s = 9°/s
         "accel_limit": 0.5,       # joint rev/s²
-        # Kept at half the velocity limit. A slew_rate above velocity_limit lets
-        # the commanded target outrun the joint it is commanding, which J2
+        # Half the velocity limit. A slew_rate above velocity_limit lets the
+        # commanded target outrun the joint it is commanding, which J2
         # (0.01875 against 0.025) and J3 (0.025 against 0.05) both avoid.
-        "slew_rate": 0.05,        # joint rev/s
+        "slew_rate": 0.0125,      # joint rev/s
         "needs_homing": False,
     },
     {
