@@ -146,6 +146,24 @@ BARE_STOP_AFTER_REV = 0.5
 # (Finding 18).  Wait on the velocity, not on a timer.
 REST_VELOCITY_ROTOR = 0.05    # rotor rev/s that counts as stopped
 REST_TIMEOUT = 10.0           # s before giving up on it ever stopping
+# `set_stop` ends the torque; it does not end the motion, and on a drive with
+# nothing to arrest it those are far apart.  Every probe here assumes the
+# distance travelled is about PROBE_MOVE, which holds on a harmonic drive
+# because its own friction stops it inside a few degrees.  A 5:1 capstan has
+# roughly a tenth the breakaway and coasts instead: on J4 the free coast
+# between breakaway sites accumulated ~40 deg at the joint against a 25 deg
+# budget, and in an earlier run carried the joint into its hard stop.
+#
+# So damp the coast rather than wait it out.  The damping torque is computed
+# here and commanded as feedforward in the same kp_scale=0/kd_scale=0 mode every
+# other probe uses, rather than by handing the firmware a kd_scale: `kd` is a
+# per-joint configured value spanning 6400x between J1 and J4, so one scale
+# factor is a mild damper on one joint and a bang-bang oscillator on another.
+# A gain stated in rotor Nm per rotor rev/s means the same thing everywhere.
+#
+# The braking torque is capped at the probe's OWN torque by every caller, so a
+# stage can never brake harder than the operator authorised it to push.
+BRAKE_GAIN_ROTOR = 1.0        # rotor Nm per rotor rev/s of coast
 # Same idea through a transmission.  Generous next to PROBE_MOVE so the sign is
 # never in doubt, but still a hard stop -- a healthy 80:1 drive turns 2 rotor
 # rev into 0.025 output rev, so this costs nothing and bounds the speed.
@@ -257,6 +275,13 @@ PROBE_SITES = 3
 # short enough not to need it.
 GATE_SHARE = 0.5
 SITE_SHARE = 0.5
+
+# Repositioning between breakaway sites is not a measurement, so it is driven
+# just hard enough to arrive.  Multiplies the breakaway already measured at
+# site 0; the surplus over 1.0 covers the scatter between sites without going
+# into speed, and every extra rev/s of arrival is budget spent on overshoot.
+NUDGE_BREAKAWAY_MARGIN = 1.5
+NUDGE_SECONDS = 3.0
 
 # moteus stores the commutation offset as 64 entries spanning one mechanical
 # revolution.
@@ -523,7 +548,9 @@ async def _guard(state, what: str) -> None:
         raise RuntimeError(f"{what}: {values[R.TEMPERATURE]:.0f} C")
 
 
-async def _wait_for_rest(controller, frame: _Frame) -> float:
+async def _wait_for_rest(controller, frame: _Frame,
+                         excursion: "_Excursion | None" = None,
+                         what: str = "coast after set_stop") -> float:
     """Block until the rotor has actually stopped.  Returns the final speed.
 
     Every open-loop probe assumes it starts from rest, and reports mean
@@ -531,11 +558,22 @@ async def _wait_for_rest(controller, frame: _Frame) -> float:
     the probe begins makes that direction look weak.  Nothing in the telemetry
     says so, because the probe measures its own displacement from wherever it
     started.  See Finding 18 and REST_VELOCITY_ROTOR.
+
+    `set_stop` ends the torque, not the motion, and the distance between those
+    two is the whole excursion budget on a joint that is free enough.  So the
+    coast is watched rather than merely waited out: J4 broke away at 0.02 Nm
+    at the rotor, coasted between breakaway sites with nothing sampling it,
+    and arrived at its hard stop -- where the guard, whose first look was the
+    next probe's first sample, correctly reported 83 deg of travel it had had
+    no opportunity to prevent.  Pass the stage's `excursion` and the guard
+    fires DURING the coast instead of after it.
     """
     deadline = time.monotonic() + REST_TIMEOUT
     while True:
         state = await controller.query()
         speed = abs(frame.to_rotor_rev(state.values[R.VELOCITY]))
+        if excursion is not None:
+            await excursion.verify(controller, state.values[R.POSITION], what)
         if speed <= REST_VELOCITY_ROTOR:
             return speed
         if time.monotonic() > deadline:
@@ -546,6 +584,64 @@ async def _wait_for_rest(controller, frame: _Frame) -> float:
                 "driving the shaft and that the axis is not back-driven by "
                 "gravity.")
         await asyncio.sleep(0.05)
+
+
+async def _brake_to_rest(controller, frame: _Frame, ceiling_rotor_nm: float,
+                         what: str = "braking to rest") -> float:
+    """Actively damp the joint to a stop.  Returns the final speed.
+
+    `_wait_for_rest` asks when the joint will stop; this decides it.  The
+    difference only matters on a drive free enough to coast, which is exactly
+    where the excursion budget is spent by motion no probe intended -- see
+    BRAKE_GAIN_ROTOR.
+
+    The damper is arithmetic here, not a gain handed to the firmware, and the
+    command is the same kp_scale=0/kd_scale=0 torque mode the probes use -- so
+    there is no position or velocity loop and nothing depends on gains `sweep`
+    has not established yet.  Torque opposes velocity and vanishes with it, so
+    the worst case is that the joint stops sooner than a coast would have.
+
+    `ceiling_rotor_nm` bounds the brake.  Callers pass the torque of the probe
+    that caused the motion, which keeps the guarantee that a stage never
+    commands more torque than the operator allowed it.
+
+    **Best effort, and deliberately so.**  A pure damper cannot bring a
+    gravity-loaded joint to rest -- it settles at the speed where damping
+    balances the load -- and on a stiff drive there is no coast to arrest in
+    the first place.  Neither is a fault, so failing to reach rest here falls
+    back to `set_stop` and lets the caller's `_wait_for_rest` deliver the
+    verdict.  That keeps the joints this was not written for behaving exactly
+    as they did before it existed.
+
+    **The excursion guard deliberately does not run in here.**  Braking IS the
+    response to a joint that has gone too far, and `_Excursion.verify` aborts
+    by calling `set_stop` -- so checking the budget mid-brake would answer a
+    joint travelling too far by releasing the only thing slowing it down, and
+    hand back a coast in place of a stop.  Callers verify once this returns,
+    which reports the same overrun from a joint that is stationary.
+    """
+    ceiling = abs(ceiling_rotor_nm)
+    deadline = time.monotonic() + REST_TIMEOUT
+    while True:
+        state = await controller.query()
+        speed_signed = frame.to_rotor_rev(state.values[R.VELOCITY])
+        speed = abs(speed_signed)
+        if speed <= REST_VELOCITY_ROTOR:
+            await controller.set_stop()
+            return speed
+        if time.monotonic() > deadline:
+            await controller.set_stop()
+            return speed
+        damping = -math.copysign(
+            min(ceiling, BRAKE_GAIN_ROTOR * speed), speed_signed)
+        state = await controller.set_position(
+            position=math.nan, velocity=0.0,
+            kp_scale=0.0, kd_scale=0.0,
+            feedforward_torque=frame.torque(damping),
+            maximum_torque=frame.torque(ceiling),
+            query=True)
+        await _guard(state, what)
+        await asyncio.sleep(0.01)
 
 
 async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
@@ -609,9 +705,14 @@ async def _open_loop(controller, torque: float, seconds: float, frame: _Frame,
                 and abs(frame.to_rotor_rev(last - start)) >= stop_after_rev):
             break
         await asyncio.sleep(0.01)
-    await controller.set_stop()
-    # Leave the rotor at rest for whatever probes next, not just for this one.
-    await _wait_for_rest(controller, frame)
+    # Leave the rotor at rest for whatever probes next, not just for this one --
+    # and on a joint that coasts, bring it to rest rather than waiting to see
+    # where it ends up.  Braking at the probe's own torque, so this cannot push
+    # harder than the probe just did.
+    await _brake_to_rest(controller, frame, abs(torque),
+                         f"braking after open loop {torque:+.3f} Nm rotor")
+    await _wait_for_rest(controller, frame, excursion,
+                         f"settling after open loop {torque:+.3f} Nm rotor")
     # Report the hold, not the ramp.  Averaging the climb in would understate
     # both velocity and current by whatever fraction of the probe was spent
     # below full torque -- and the ramp exists to make the joint move, not to
@@ -640,8 +741,14 @@ async def _breakaway(controller, sign: int, frame: _Frame,
     `probe_max`.  All thresholds here are rotor-referenced; `frame` puts them in
     whatever units the controller currently wants.
     """
+    # Not a fixed timer.  `start` is the reference every "has it moved yet"
+    # test below is measured against, so capturing it while the joint is still
+    # coasting from the previous site understates the displacement and keeps
+    # the ramp climbing past the torque that already broke the joint away --
+    # Finding 18, in the third place it turned up.
     await controller.set_stop()
-    await asyncio.sleep(0.25)
+    await _wait_for_rest(controller, frame, excursion,
+                         f"settling before breakaway probe {sign:+d}")
     state = await controller.query()
     start = state.values[R.POSITION]
     torque = 0.0
@@ -661,10 +768,21 @@ async def _breakaway(controller, sign: int, frame: _Frame,
                                        f"breakaway probe {sign:+d}")
             moved = abs(frame.to_rotor_rev(state.values[R.POSITION] - start))
             if moved > PROBE_MOVE:
-                await controller.set_stop()
+                # PROBE_MOVE is what counts as broken away, not what the joint
+                # then travels: cutting the torque leaves it coasting, and on a
+                # free drive the coast is far longer than the 0.05 rotor rev
+                # that triggered this.  Ride it out here, inside the probe that
+                # caused it and under the guard, rather than leaving it to be
+                # discovered by whatever runs next.
+                await _brake_to_rest(controller, frame, torque,
+                                     f"braking after breakaway probe {sign:+d}")
+                await _wait_for_rest(controller, frame, excursion,
+                                     f"coast after breakaway probe {sign:+d}")
                 return torque
             await asyncio.sleep(0.01)
     await controller.set_stop()
+    await _wait_for_rest(controller, frame, excursion,
+                         f"coast after breakaway probe {sign:+d}")
     return None
 
 
@@ -926,9 +1044,17 @@ async def cmd_check(controller, stream, args) -> dict:
     nudge_span = GEARED_STOP_AFTER_REV
     site_span_deg = None
     if excursion is not None:
+        # The furthest site sits at nudge_span x (PROBE_SITES - 1), not at
+        # nudge_span -- the hops alternate but they also GROW, landing at 0,
+        # +1x, -2x.  Dividing the share by that span is what makes SITE_SHARE
+        # mean what it says: the sites occupy their half of the budget and the
+        # probes and their stops have the other half.  Without it the outermost
+        # site lands on the budget exactly and the first probe there trips the
+        # guard, which is J4 at 27.21 deg against 25.
         nudge_span = min(nudge_span,
-                         frame.to_rotor_rev(excursion.budget * SITE_SHARE))
-        site_span_deg = nudge_span * 360.0 / reduction
+                         frame.to_rotor_rev(excursion.budget * SITE_SHARE
+                                            / max(PROBE_SITES - 1, 1)))
+        site_span_deg = nudge_span * (PROBE_SITES - 1) * 360.0 / reduction
         print(f"  sites spread over +/-{site_span_deg:.2f} deg at the joint "
               "(excursion-capped) -- the spread below is uniformity over THAT, "
               "not over the output revolution")
@@ -950,9 +1076,50 @@ async def cmd_check(controller, stream, args) -> dict:
             # cogging-dominated regime needs, but a breakaway taken this way
             # characterises the few degrees the arm allows and not the
             # revolution. Say so when reporting it.
+            #
+            # The hop is aimed at the ANCHOR, not taken from wherever the last
+            # probe finished.  `_open_loop` stops after a distance measured from
+            # its own start, so commanding `nudge_span * site` blindly adds the
+            # residue every previous probe left behind -- and each probe leaves
+            # PROBE_MOVE plus its stop.  Through 80:1 that residue is 0.2 deg at
+            # the joint and invisible; at 5:1 it is 3.6 deg and compounds until
+            # the sites are nowhere near where this comment claims.
+            #
+            # And it is driven at the gentlest torque known to move THIS joint,
+            # not at the probe torque.  Repositioning is not a measurement, so
+            # the only thing asked of it is that it arrive: overshoot is
+            # distance spent out of the budget for nothing.  Site 0 has just
+            # measured breakaway, so use it -- 1.5x is enough to clear the
+            # scatter between sites without the surplus going into speed.  On
+            # J4 that is 0.045 Nm against a 0.100 Nm probe, a 4.7x cut in the
+            # net accelerating torque; the cap means a stiff joint, whose
+            # breakaway already exceeds the probe torque, is unaffected.
+            nudge_torque = probe_torque
+            if samples:
+                nudge_torque = min(probe_torque,
+                                   max(samples) * NUDGE_BREAKAWAY_MARGIN)
             nudge_sign = 1 if site % 2 else -1
-            await _open_loop(controller, nudge_sign * probe_torque, 0.4, frame,
-                             nudge_span * site, excursion)
+            span = nudge_span * site
+            if excursion is not None:
+                here = (await controller.query()).values[R.POSITION]
+                drift = frame.to_rotor_rev(here - excursion.anchor)
+                travel = nudge_sign * span - drift
+                nudge_sign = 1 if travel >= 0 else -1
+                span = abs(travel)
+            if span > 0.0:
+                # Longer than the old fixed 0.4 s, because the torque above is
+                # deliberately close to breakaway and a hop that times out
+                # short leaves the site somewhere other than where it is
+                # reported to be.  `stop_after_rev` still ends it the moment it
+                # arrives, so a joint that moves freely pays none of this.
+                await _open_loop(controller, nudge_sign * nudge_torque,
+                                 NUDGE_SECONDS, frame, span, excursion)
+            if excursion is not None:
+                here = (await controller.query()).values[R.POSITION]
+                landed = frame.to_rotor_rev(here - excursion.anchor)
+                print(f"  site {site} at {landed * 360.0 / reduction:+.2f} deg "
+                      f"from the anchor (aimed "
+                      f"{(1 if site % 2 else -1) * nudge_span * site * 360.0 / reduction:+.2f})")
         for sign in (1, -1):
             torque = await _breakaway(controller, sign, frame, probe_max,
                                       excursion)

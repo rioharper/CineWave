@@ -1086,7 +1086,16 @@ def test_tune_sweep_alternates_so_the_joint_does_not_walk():
 
 def test_tune_refuses_a_step_that_would_leave_the_budget():
     # A budget that the direction gate fits inside but a single step does not.
-    args = tune_args(max_excursion=1.0, amplitude=0.01)
+    #
+    # The gap is deliberately wide rather than tuned to the edge. `sweep` runs
+    # check's gates first, so the budget has to hold the direction probe, three
+    # breakaway sites AND the stop after each -- `_open_loop` now brakes and
+    # verifies at rest, so travel after a probe cuts out is counted rather than
+    # going unmeasured. This test is about which path refuses the step, not
+    # about the smallest budget check can finish in, and at the old 1.0 deg the
+    # gate itself finished at 1.06 and tripped the guard, passing for the wrong
+    # reason. 18 deg of step against a 5 deg budget cannot be ambiguous.
+    args = tune_args(max_excursion=5.0, amplitude=0.05)
     try:
         run_tune(tune.cmd_sweep, args)
     except RuntimeError as exc:
