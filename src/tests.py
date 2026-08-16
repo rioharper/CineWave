@@ -250,6 +250,46 @@ def test_joint_config():
                 f"the {drive} Nm it drives into the stop with")
 
 
+def test_current_cap_shortfall():
+    """A design_torque the controller's current cap cannot deliver is audible.
+
+    The gap this closes: joint_torque_limit() clamps against the MOTOR's peak,
+    which on every joint here sits well above servo.max_current_A — so the
+    clamp that exists passes while the limit that actually binds is unchecked.
+    J1 declared 60 Nm behind a 35 A cap worth 79.5 all session, which was
+    generous by luck, and the same cap against the 100 Nm it now declares would
+    have swallowed a fifth of it silently.
+    """
+    jdef = joint_def(1)
+    wanted = joint_torque_limit(jdef)
+
+    # Exactly enough is not a shortfall, and the boundary is where an
+    # off-by-one would live.
+    exact = wanted / (config.MOTOR_KT * jdef["gear_ratio"])
+    assert config.current_cap_shortfall(jdef, exact) is None
+    assert config.current_cap_shortfall(jdef, exact * 1.5) is None
+
+    # A cap below it names the joint, both numbers, and the way out.
+    note = config.current_cap_shortfall(jdef, exact * 0.5)
+    assert note and jdef["label"] in note, note
+    assert "silently capped" in note, note
+
+    # The arithmetic runs the other way too: what it says to raise the cap to
+    # must actually clear the shortfall it is complaining about.
+    import re
+    needed = float(re.search(r">= (\d+) A", note).group(1))
+    assert config.current_cap_shortfall(jdef, needed) is None, (
+        f"the fix it prints ({needed} A) does not clear its own check")
+
+    # Every configured joint is reachable at some sane current, or the entry is
+    # asking for torque this motor cannot make at any cap — which is what
+    # MOTOR_PEAK_TORQUE is for, and is a different failure.
+    for j in JOINT_DEFS:
+        amps = joint_torque_limit(j) / (config.MOTOR_KT * j["gear_ratio"])
+        assert amps <= MOTOR_PEAK_TORQUE / config.MOTOR_KT + 1e-9, (
+            f"{j['label']}: needs {amps:.0f} A, past the motor's own peak")
+
+
 def _travel(**overrides) -> JointTravel:
     """A plausible J1 survey: 54° of travel with zero near the middle."""
     fields = dict(motor_id=1, label="J1 · Base",

@@ -1144,8 +1144,31 @@ counts as the end; they just stop paying for it in watts while they make it.
 
 `servo.max_current_A` is also worth capping per joint.  It arrives at **100 A**,
 which permits 539 W of winding dissipation and 230 Nm at an 80:1 joint —
-neither of which this machine has any use for.  J1 is set to 35 A, which still
-allows 80 Nm, 34% over its design torque.
+neither of which this machine has any use for.
+
+**But it is a torque ceiling as well as a thermal one, and it is the BINDING
+one.**  `config.py`'s `joint_torque_limit()` clamps `design_torque` against the
+motor's 1.7 Nm peak, which at 80:1 is 136 Nm — far above any cap in use here.
+So the check that exists never fires, and the limit that actually decides what
+the joint can do is this one, which `config.py` could not see at all until
+2026-08-16:
+
+| joint | cap | delivers, at Kt 0.0284 | against design_torque |
+|---|---|---|---|
+| J1, before | 35 A | 79.5 Nm | fine at 60, **would have silently capped 100** |
+| **J1 / J2, now** | **45 A** | **102.2 Nm** | 100 Nm, with margin |
+| J3 | 100 A | 227 Nm | 25 Nm — generous, and 511 W at stall |
+| J4 / J5 | 35 A | 5.0 Nm | 4.5 Nm |
+| J6 | 100 A | 2.8 Nm | 1.6 Nm — still stock, deliberately (see its section) |
+
+`config.current_cap_shortfall()` now says so out loud at startup, as a note
+rather than a refusal — a joint that cannot reach its declared torque is weaker
+than advertised, not dangerous.  **Raise a `design_torque` and check the cap in
+the same edit**, or the number is decoration.
+
+Note the direction J2 moved: 100 A → 45 A **raised** its usable torque ceiling
+to a real one while dropping permitted dissipation from 511 W to ~104 W.  A cap
+that is too high is not "safe by default"; it is just unmeasured.
 
 ### The two questions are one question
 

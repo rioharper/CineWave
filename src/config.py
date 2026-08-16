@@ -25,6 +25,8 @@ A MEASURED TRAVEL BEATS A DECLARED ONE
     `python3 src/travel.py --id N show` to see whether the two still agree.
 """
 
+import math
+
 import calibration
 
 # ─── Where the reduction lives ───────────────────────────────────────────────
@@ -49,6 +51,15 @@ import calibration
 # Commissioning a new joint sets the ratio; see docs/motor-commissioning.md §3.
 # A controller still at ratio 1.0 (an uncommissioned axis) will fail the
 # preflight rather than be driven with joint-unit numbers it will misread.
+
+# Nm per amp at the ROTOR.  The figure §4b uses throughout to turn measured
+# current into torque, so it is stated once here rather than re-derived.
+#
+# Worth knowing it is conservative: 9.5493 / Kv gives 0.0314 from J1's measured
+# Kv of 303.97, ~10% higher.  Everything below asks "can the controller make
+# this torque", so the lower Kt is the cautious direction — it over-estimates
+# the current a given torque needs.
+MOTOR_KT = 0.0284
 
 MOTOR_PEAK_TORQUE = 1.7          # Nm at the ROTOR — mj5208 datasheet peak.
                                  # The only rotor-referenced number in the file,
@@ -95,28 +106,56 @@ JOINT_DEFS = [
     {
         "label": "J1 · Base",
         "motor_id": 1,
-        # RAISED 2026-08-15 from 30.0, after measuring the joint with the arm
-        # on it. Breakaway is 30-35 Nm (0.375-0.438 at the rotor), so the old
-        # 30.0 did not clear the joint's own friction and the joint could not
-        # be driven at all inside its declared budget -- see §4b and the J1
-        # section of docs/motor-commissioning.md.
+        # WHY THIS NUMBER KEEPS GOING UP, 30 -> 60 -> 100 over two days: every
+        # raise came from the same discovery in a different form, which is that
+        # FRICTION IS A COST THE CEILING HAS TO CARRY BEFORE ANY OF IT MOVES THE
+        # ARM. The original 30 was 15 Nm static x 2.0, which budgeted for the
+        # load and not for the transmission -- and on a base yaw axis friction
+        # is the dominant term, because gravity contributes almost nothing about
+        # a vertical axis. Breakaway alone is 30-35 Nm with the arm on.
         #
-        # 30 Nm was 15 Nm static x 2.0, which budgeted for the load and not for
-        # the transmission. Friction is a cost the design number has to carry
-        # ON TOP of useful torque, and on a base yaw axis it is the dominant
-        # term because gravity contributes almost nothing about a vertical
-        # axis. 60 Nm asks 0.75 Nm of the rotor, 44% of the mj5208's 1.7 Nm
-        # peak.
-        #
-        # The split depends on SPEED, which is the part that is easy to get
+        # The split also depends on SPEED, which is the part that is easy to get
         # wrong. Drag is 30 Nm at rest but 38 Nm at this joint's 9 deg/s and
-        # 63 Nm at 36 deg/s -- so "30 friction + 30 useful" is only true
-        # standing still. At the configured velocity_limit it is 38 + 22, and
-        # at 36 deg/s there is nothing left at all. J2 measures the same curve,
-        # so this is the HD-25 II's own characteristic and not a fault: budget
-        # against drag AT THE SPEED THE JOINT ACTUALLY RUNS.
-        "design_torque": 60.0,    # Nm at the joint (38 Nm drag at 9 deg/s + 22 useful)
-        "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
+        # 63 Nm at 36 deg/s -- so "30 friction + 30 useful" was only ever true
+        # standing still. At the configured velocity_limit it is 38 + 62 useful
+        # against this ceiling, and at 36 deg/s there would be nothing left at
+        # all. J2 measures the same curve, so this is the HD-25 II's own
+        # characteristic and not a fault: budget against drag AT THE SPEED THE
+        # JOINT ACTUALLY RUNS.
+        #
+        # RAISED 2026-08-16, 60.0 -> 100.0, from the operator jogging the
+        # joint under travel.py and finding 60 Nm insufficient to drive it.
+        # That is the same evidence that took it 30 -> 60 the day before, from
+        # the same place: the ceiling has to clear the joint's own friction
+        # before any of it is available to move the arm.
+        #
+        # 100 Nm asks 1.25 Nm of the rotor -- 74% of the mj5208's 1.7 Nm peak,
+        # so there is real headroom left and this is not near the motor's wall.
+        #
+        # BUT design_torque ALONE DOES NOT DELIVER IT, and that is the part
+        # worth reading. joint_torque_limit() clamps against the MOTOR, and
+        # nothing here knows about `servo.max_current_A`, which is the binding
+        # limit in practice:
+        #
+        #     J1 was at 35 A x Kt 0.0284 = 0.994 Nm rotor = 79.5 Nm at the
+        #     joint, so a declared 100 would have been silently capped at 79.5
+        #
+        # i.e. exactly the shape of Finding 28 and Finding 36 -- a limit that
+        # looks set, reads plausibly, and is not connected to what it names.
+        # The cap moved to 45 A with this change (102 Nm at the documented Kt,
+        # and still enough at the 0.0314 the Kv figure implies). If you raise
+        # design_torque again, raise the cap with it or nothing happens.
+        #
+        # AND IT COSTS HEAT, which is the reason not to go higher for its own
+        # sake. §9's table, extended: dissipation goes as the square, so at
+        # stall 40 Nm is 16 W, 60 Nm is 37 W, and 100 Nm is ~104 W into the
+        # windings with the joint not moving. The controller starts derating at
+        # 50 C and there is no winding thermometer on this machine, so this is
+        # a ceiling for breaking away, not a setting to lean on. travel.py's
+        # --max-torque is the knob for keeping a jog session cool, and it now
+        # defaults to this number rather than to 60.
+        "design_torque": 100.0,   # Nm at the joint — needs max_current_A >= 45
+        "gear_ratio": 80.0,       # HD-25 II → asks 1.250 Nm of the rotor
         # WIDENED 2026-08-16, ±4.5° → ±10°, on the OPERATOR'S CONFIRMATION that
         # J1 has 20° of usable swing. Read the provenance carefully, because
         # Finding 36 is about exactly this distinction:
@@ -172,29 +211,53 @@ JOINT_DEFS = [
     {
         "label": "J2 · Shoulder",
         "motor_id": 2,
-        "design_torque": 60.0,    # Nm at the joint (30 Nm static x 2.0)
-        "gear_ratio": 80.0,       # HD-25 II → asks 0.750 Nm of the rotor
+        # RAISED 2026-08-16, 60.0 -> 100.0, alongside J1 and for the same
+        # reason: the operator jogging under travel.py found 60 Nm insufficient
+        # to drive the joint. See J1's entry above for the full argument; the
+        # short version is that the ceiling must clear friction before any of it
+        # moves the arm, and J2's HD-25 II breaks away at 21-26 Nm unloaded with
+        # drag climbing ~0.9 Nm per deg/s on top.
+        #
+        # J2's current cap moved the OPPOSITE way from J1's. It was still at the
+        # stock 100 A, which is not a torque limit at all here (100 A x Kt x 80
+        # = 227 Nm, well past the motor's own 136 Nm ceiling) but does permit
+        # **511 W** of winding dissipation at stall. Bringing it to 45 A both
+        # enables the 100 Nm and caps that at ~104 W. So this joint gained a
+        # torque ceiling and lost a hazard in the same edit.
+        "design_torque": 100.0,   # Nm at the joint — needs max_current_A >= 45
+        "gear_ratio": 80.0,       # HD-25 II → asks 1.250 Nm of the rotor
         "hard_stop_to_center": 0.0,
-        # Surveyed 2026-08-15 with `travel.py --id 2 survey`: measured
-        # -0.07480 .. +0.12311 joint rev from the zero mark,
-        # less a 1.80 deg margin at each end.  Zero is taken from:
-        # perpto J1
+        # ±10 deg about wherever J2 is standing at launch, matching J1 and J3.
         #
-        # PASTED IN 2026-08-16, which is later than it should have been. The
-        # survey has been in force since the day it was taken — position_range()
-        # prefers cal/joint-travel.json over this file — so the arm was already
-        # driving 67.65 deg while these numbers said 13.50, and startup printed
-        # travel_disagreement() on every run to say so. cal/ is gitignored, so
-        # THIS is the only place the measurement is ever reviewed, and a
-        # reviewable record nobody updates is the thing that made J1-J3's
-        # original limits placeholders in the first place.
+        # ITS SURVEY WAS TAKEN OUT OF SERVICE 2026-08-16, and the reason is
+        # §9's own argument rather than a doubt about the measurement. The
+        # survey is good: -0.07480 .. +0.12311 joint rev, 71.25 deg, taken
+        # 2026-08-15 with `travel.py --id 2 survey`, less a 1.80 deg margin ->
+        # -0.06980 .. +0.11811 (67.65 deg), from a mark described as
+        # "perpto J1". It is preserved at cal/joint-travel.json.disabled and
+        # nothing about it has been contradicted.
         #
-        # J2 is the only surveyed joint on the machine and therefore the only
-        # one that must be re-zeroed every power cycle before the arm will move
-        # at all (§9, and control.py's travel preflight):
-        #     python3 src/travel.py --id 2 zero
-        "position_min": -0.06980,   # joint rev (-25.13 deg) — SURVEYED
-        "position_max": 0.11811,    # joint rev (+42.52 deg) — SURVEYED
+        # What failed is the MARK, not the travel. A surveyed limit is measured
+        # FROM a pose, and re-zeroing demands the operator return to that pose
+        # within AT_MARK_TOLERANCE -- 0.18 deg, because the rezero residual
+        # tracks sub-lattice placement 1:1. The operator could not re-find
+        # "perpto J1" to a fifth of a degree, so `travel.py --id 2 zero`
+        # correctly refused, every time, and correctly: §9 says a travel limit
+        # whose pose cannot be found again "describes nothing".
+        #
+        # So the survey is not wrong, it is UNUSABLE UNTIL THE MARK IS, and the
+        # honest state is the one J1 and J3 are already in -- no survey in
+        # force, zero taken wherever the joint powers up, a conservative
+        # symmetric window around it. That is a downgrade in accuracy and an
+        # upgrade in honesty.
+        #
+        # TO RESTORE IT: give J2 a mark that can be hit to 0.18 deg (a scribed
+        # line, a face that goes flush -- §9 is specific that "roughly where it
+        # was last time" is worth nothing), re-run `travel.py --id 2 survey` to
+        # record it, move cal/joint-travel.json.disabled back, and paste the
+        # block it prints over these two numbers.
+        "position_min": -0.02778,   # joint rev (±10°) — about the launch pose
+        "position_max": 0.02778,
         "velocity_limit": 0.025,  # joint rev/s — slower, gravity-loaded joint
         "accel_limit": 0.05,      # gentler ramp to stay within torque envelope
         "slew_rate": 0.01875,     # joint rev/s — clamp how fast the target moves
@@ -212,27 +275,82 @@ JOINT_DEFS = [
         # the controller and would match a wrong ratio to a wrong ratio.
         "gear_ratio": 80.0,       # → asks 0.3125 Nm of the rotor
         "hard_stop_to_center": 0.00875,   # joint rev
-        # WIDENED 2026-08-16, 9° → 20°, operator-confirmed. Same provenance
-        # caveat as J1's entry above: confirmed is not surveyed, and J3 has no
-        # hard stop either.
+        # ±20° about the STRAIGHT pose, which the operator holds by hand at
+        # launch. Zero is taken there, so the demo is centred on straight.
+        "position_min": -0.05556,   # joint rev (±20°) — about the placed pose
+        "position_max": 0.05556,
         #
-        # THE SIGN IS THE PART THAT CARRIES INFORMATION HERE. J3 is not resting
-        # at a neutral pose — gravity leaves it ~45° BELOW the J2 normal, and
-        # that droop is where it sits when the app takes its zero. So this
-        # travel runs one way, POSITIVE, and positive is UP: the 20° lifts the
-        # elbow back toward straight-out, against gravity, rather than dropping
-        # it further into the droop. Confirmed by the operator 2026-08-16.
+        # ITS SURVEY WAS RETIRED 2026-08-16, and unlike J2's the reason is that
+        # the survey was WRONG about the joint rather than about its mark.
+        # Measured -0.08603 .. +0.17239 rev (93.03 deg) from a mark recorded as
+        # "straight from J2", preserved at cal/joint-travel.json.j3-disabled.
         #
-        # Which means the demo's opening pose is the drooped one and the joint
-        # climbs out of it — the arm is at its most extended in the MIDDLE of
-        # the move, not at the ends. demo._ONE_WAY_SWEEP is shaped for exactly
-        # that: depart from an end, reach the far end, return.
+        # The operator then held the elbow straight and it read **-68.28 deg**,
+        # i.e. 39 deg BELOW the survey's own lower limit. So:
         #
-        # If this sign is ever wrong the joint drives 20° further down under
-        # gravity's help, which is the one direction where the load assists the
-        # error. Worth re-confirming after any re-assembly.
-        "position_min": 0.0,      # travels one way from zero only — UP
-        "position_max": 0.05556,  # joint rev (20°) — operator-confirmed
+        #   * the mark called "straight from J2" was not the straight pose
+        #   * the survey's lower end was not a mechanical limit, it was where
+        #     the jog stopped. §9 says the stall hint is advisory and a human
+        #     decides what counts as the end — this is what that looks like
+        #     when the human stops early, and the number carries no sign of it
+        #   * a surveyed joint is NOT rezeroed at startup, so launching with
+        #     the elbow held straight would have put it 39 deg outside its
+        #     limit and driven it 39 deg upward to get back inside
+        #
+        # WHY ±20 AND NOT MORE. Above straight, 128.5 deg is proven (the
+        # survey's upper end reached it). Below straight, NOTHING has been
+        # measured — gravity does not even hold the joint there, it rests ~60
+        # deg above. So the symmetric range is bounded entirely by the
+        # unmeasured side, and 20 deg is a guess on that side deliberately kept
+        # small. Widen it only from a measurement, and note that the way to get
+        # one is a survey that actually jogs to the stop.
+        #
+        # STANDING LESSON, worth more than the number: this joint went 9 deg
+        # (placeholder) -> 20 deg (by eye) -> 89 deg (surveyed) -> a survey that
+        # missed the operating pose entirely. Each step was more confident than
+        # the last and three of the four were wrong. J1 is still on a by-eye
+        # 20 deg.
+        #
+        # THE HISTORY BELOW IS KEPT because the trap it describes is still live
+        # on any joint that is placed by hand rather than surveyed:
+        #
+        # It was [0, +20°] for most of 2026-08-16 and that was a trap. Gravity
+        # leaves this elbow ~45° below the J2 normal, so the drooped pose is
+        # where the app would find it, and running the whole 20° upward from
+        # there lifts it toward straight-out — which is what the wrist needs.
+        #
+        # What that misses is that a hand-placed joint's zero is WHEREVER THE
+        # OPERATOR PUTS IT. A one-directional range carries an unstated
+        # assumption about where its origin sits, and the operator cannot see
+        # it: place the elbow anywhere but the bottom of its swing and part of
+        # the range lands outside the joint's reach; place it at the top and
+        # ALL of it does, at which point the joint sits against its software
+        # limit and does not respond — reported from the machine as "J3 won't
+        # move at all in software", with the joint itself perfectly healthy.
+        # Symmetric ±10° replaced it, and the survey has now replaced that.
+        #
+        # IT WAS [0, +20°] FOR MOST OF 2026-08-16 AND THAT WAS A TRAP. The
+        # reasoning was sound and the failure mode was not anticipated: gravity
+        # leaves this elbow ~45° below the J2 normal, so the drooped pose is
+        # where the app would find it, and running the whole 20° upward from
+        # there lifts it toward straight-out — which is what the wrist needs.
+        #
+        # What that misses is that J3's zero is WHEREVER THE OPERATOR PUTS IT.
+        # A one-directional range carries an unstated assumption about where
+        # the origin sits, and the operator cannot see it: place the elbow
+        # anywhere other than the bottom of its swing and part of the range
+        # lands outside the joint's reach. Place it at the TOP and the entire
+        # range is unreachable, at which point the joint sits against its
+        # software limit and does not respond to anything — reported from the
+        # machine as "J3 won't move at all in software", with the joint itself
+        # perfectly healthy (it takes commands at 8.7 Nm of breakaway, well
+        # inside its 25 Nm budget).
+        #
+        # A symmetric range has no such assumption. Wherever it is placed, it
+        # can move both ways, and the only thing the operator has to get right
+        # is not parking it hard against an end — which is the same thing J1
+        # already asks of them. THE COST is that the demo lifts 10° rather than
+        # 20°; the benefit is that it works from any placement.
         "velocity_limit": 0.05,   # joint rev/s
         "accel_limit": 0.1,       # joint rev/s²
         "slew_rate": 0.025,       # gravity-loaded, don't let slider outrun motor
@@ -689,6 +807,52 @@ def travel_disagreement(
             f"config.py still declares [{declared_min:+.5f}, "
             f"{declared_max:+.5f}]. Paste the block from "
             f"`python3 src/travel.py --id {jdef['motor_id']} show`.")
+
+
+def deliverable_joint_torque(jdef: dict, max_current_A: float) -> float:
+    """Nm at the joint the controller can actually produce at this current cap."""
+    return max_current_A * MOTOR_KT * jdef.get("gear_ratio", 1.0)
+
+
+def current_cap_shortfall(jdef: dict, max_current_A: float,
+                          tolerance: float = 1e-6) -> str | None:
+    """None if `servo.max_current_A` can deliver this joint's torque budget.
+
+    joint_torque_limit() clamps design_torque against the MOTOR's peak, which
+    is the right check and is not the binding one in practice: the controller's
+    own current cap sits below the motor on every joint here, and nothing in
+    this file knew about it.  So a design_torque could be raised, reviewed and
+    committed while the controller quietly delivered less — J1 spent this
+    session declaring 60 Nm behind a 35 A cap worth 79.5, which happened to be
+    generous, and would have declared 100 Nm behind the same cap had nobody
+    checked.
+
+    That is Finding 28's shape (a protection disconnected from what it names)
+    and Finding 36's (a limit nobody tied to a measurement), so it gets the
+    same treatment as travel_disagreement(): NOT a fault, because a joint that
+    cannot reach its ceiling is merely weaker than declared rather than
+    dangerous — but audible, because the alternative is a number that reads
+    correct and is not.
+
+    Only shortfall is reported.  A cap far ABOVE what a joint needs is a
+    thermal question rather than a correctness one (J6 still sits at the stock
+    100 A, permitting 539 W), and it is argued per-joint where it belongs.
+    """
+    wanted = joint_torque_limit(jdef)
+    available = deliverable_joint_torque(jdef, max_current_A)
+    if available >= wanted - tolerance:
+        return None
+    # CEIL, not round. This message tells somebody what to set, so the number
+    # has to satisfy the check it is printed by -- J1's exact requirement is
+    # 44.014 A, and a rounded "44" delivers 99.97 Nm against a 100 Nm budget,
+    # i.e. advice that reproduces the warning it was given to clear. That is
+    # Finding 38 exactly, caught here by its own test rather than on a machine.
+    needed = math.ceil(wanted / (MOTOR_KT * jdef.get("gear_ratio", 1.0)))
+    return (f"{jdef['label']}: budgets {wanted:.1f} Nm at the joint but "
+            f"servo.max_current_A is {max_current_A:g} A, which delivers only "
+            f"{available:.1f} Nm (Kt {MOTOR_KT}). Commands above that are "
+            f"silently capped. Raise the cap to >= {needed} A or lower "
+            f"design_torque to {available:.0f}.")
 
 
 def joint_def(motor_id: int) -> dict:

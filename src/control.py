@@ -38,6 +38,7 @@ from config import (
     MANUAL_HOME_MOTOR_ID,
     MANUAL_HOME_DEPENDENTS,
     CONTROL_RATE_HZ,
+    current_cap_shortfall,
     DEFAULT_VELOCITY_LIMIT,
     DEFAULT_ACCEL_LIMIT,
     DEFAULT_SLEW_RATE,
@@ -103,7 +104,7 @@ async def _verify_gear_ratios(transport) -> None:
     syntactically valid, the joint just moves N times too far.  Cheap to check
     once at startup, so check it.
     """
-    problems = []
+    problems, notes = [], []
     for jdef in JOINT_DEFS:
         label = jdef["label"]
         try:
@@ -118,6 +119,23 @@ async def _verify_gear_ratios(transport) -> None:
         problem = ratio_mismatch(jdef, actual)
         if problem:
             problems.append(problem)
+
+        # Read the current cap while the stream is already open. This is a NOTE
+        # rather than a refusal: a joint that cannot reach its declared torque
+        # is weaker than advertised, not dangerous, so it must not stop the arm
+        # the way a wrong ratio does. But it must be said, because the failure
+        # is a design_torque that reads correct and is silently capped below —
+        # see config.current_cap_shortfall.
+        try:
+            amps = float(await _read_conf(console, "servo.max_current_A"))
+        except Exception:
+            continue                       # not worth failing startup over
+        shortfall = current_cap_shortfall(jdef, amps)
+        if shortfall:
+            notes.append(shortfall)
+
+    for note in notes:
+        print(f"[CTRL] {note}")
 
     if problems:
         raise RuntimeError(
@@ -305,17 +323,30 @@ async def control_loop(state: SharedState):
 
             console = moteus.Stream(controller)  # moteus console, not stream.py
             await asyncio.sleep(0.02)
-            # Take the current position as zero — there is no hard stop here.
-            # Unless the joint has been surveyed, in which case travel.py has
-            # already put zero on a physical mark and the preflight has just
-            # confirmed the controller is still carrying it. Rezeroing would
-            # move zero to wherever the arm happens to be standing and quietly
-            # invalidate every limit measured from the mark.
-            if calibration.for_motor(motor_id) is None:
-                await console.command(b"d rezero 0\n")
-                await asyncio.sleep(0.05)
+            # THE REZERO USED TO HAPPEN HERE, and it was the wrong end of the
+            # handshake. This joint has no hard stop, so zero is wherever the
+            # operator puts it — which means taking the pose as zero BEFORE
+            # they have placed it captured the pose the arm happened to power
+            # up in, and then the hold loop below drove the joint back to it
+            # every time they tried to move it. The status line said "Position
+            # J3 by hand" while the servo fought them for it at the joint's
+            # full torque budget. Reported from the machine 2026-08-16 as the
+            # elbow "going in the opposite direction".
+            #
+            # So an UNSURVEYED joint is now left de-energised for the
+            # placement and rezeroed at the confirmation instead — see below.
+            # Harmonic-drive friction holds it meanwhile: J3 breaks away at
+            # 1.76-4.48 Nm at the joint and drifts only degrees an hour under
+            # gravity, which is steadier than a hand.
+            #
+            # A SURVEYED joint is the opposite case and keeps the old
+            # behaviour: travel.py has already put zero on a physical mark and
+            # the preflight has just confirmed the controller still carries it,
+            # so there is nothing to place and rezeroing would destroy it. That
+            # handshake is "confirm it", not "place it", and holding is right.
             await console.command(b"d stop\n")
             await asyncio.sleep(0.05)
+            placing = calibration.for_motor(motor_id) is None
 
             try:
                 # Long-but-finite watchdog while the wrist joints block CAN
@@ -329,23 +360,29 @@ async def control_loop(state: SharedState):
                 print(f"[CTRL] {label} watchdog config error: {e}")
 
             controllers[motor_id] = controller
-            state.update_joint(motor_id, homed=True, enabled=True)
+            # `enabled` is what the GUI paints as "this joint is under power",
+            # so a joint being placed by hand must not claim it. `homed` waits
+            # for the confirmation too: it is what _hold_positions() looks at,
+            # and holding is the thing being avoided.
+            state.update_joint(motor_id, homed=not placing, enabled=not placing)
 
-            # A surveyed joint is already standing on its zero mark, so the
-            # handshake stops being "place it" and becomes "confirm it" — the
-            # gate the wrist joints wait behind either way, since homing them
-            # with the elbow in an unknown pose can collide.
-            if calibration.for_motor(motor_id) is not None:
+            if placing:
+                state.set_status(f"Position {label} by hand — it is FREE — "
+                                 f"then click Confirm J{MANUAL_HOME_MOTOR_ID}")
+            else:
                 state.set_status(f"{label} zeroed on its mark — click "
                                  f"Confirm J{MANUAL_HOME_MOTOR_ID} to continue")
-            else:
-                state.set_status(f"Position {label} by hand, then click "
-                                 f"Confirm J{MANUAL_HOME_MOTOR_ID}...")
+
             while not state.is_manual_home_confirmed() and not state.should_shutdown():
-                result = await controller.set_position(
-                    position=state.get_target(motor_id), velocity=0.5,
-                    maximum_torque=_max_torque(motor_id), query=True,
-                )
+                # Query only while placing. Commanding a position here is what
+                # made the joint fight the hand that was positioning it.
+                if placing:
+                    result = await controller.query()
+                else:
+                    result = await controller.set_position(
+                        position=state.get_target(motor_id), velocity=0.5,
+                        maximum_torque=_max_torque(motor_id), query=True,
+                    )
                 if result is not None and hasattr(result, "values"):
                     state.update_joint(
                         motor_id,
@@ -354,6 +391,31 @@ async def control_loop(state: SharedState):
                         actual_torque=result.values.get(moteus.Register.TORQUE, 0.0),
                     )
                 await asyncio.sleep(0.02)
+
+            # NOW take the placed pose as zero, and only now start holding it.
+            # Doing this at the confirmation rather than before it is the whole
+            # point: "where the operator put it" is not knowable until they say
+            # they are done.
+            if placing and not state.should_shutdown():
+                await console.command(b"d rezero 0\n")
+                await asyncio.sleep(0.05)
+                state.set_target(motor_id, 0.0)
+                # Re-read before anything else looks. A rezero moves the frame
+                # the joint reports in, so every cached reading is now in the
+                # old one — and nothing else refreshes this joint until phase 3,
+                # which is on the far side of J4's homing seek. Without this the
+                # GUI shows the pre-placement number for the whole of homing,
+                # i.e. exactly while the operator is watching to see whether
+                # their placement took.
+                result = await controller.query()
+                if result is not None and hasattr(result, "values"):
+                    state.update_joint(
+                        motor_id,
+                        actual_rev=result.values.get(moteus.Register.POSITION, 0.0),
+                        actual_vel=result.values.get(moteus.Register.VELOCITY, 0.0),
+                        actual_torque=result.values.get(moteus.Register.TORQUE, 0.0),
+                    )
+                state.update_joint(motor_id, homed=True, enabled=True)
 
             state.set_status(f"{label} confirmed. Proceeding...")
             await asyncio.sleep(0.1)
@@ -472,7 +534,27 @@ async def control_loop(state: SharedState):
     with state._lock:
         state.homing_complete = True
     state.set_status("Ready")
+
+    # One line per joint before the loop starts, because "the arm came up" is
+    # not the same claim as "every joint is being commanded" and until
+    # 2026-08-16 nothing distinguished them. A joint that fails to reach
+    # homed=True is skipped silently for the rest of the session — phase 3's
+    # `if not joint.homed: continue` is the only trace, and it is not printed.
+    # That is the shape of "J3 won't move and nothing says why".
     print("[CTRL] All joints initialized. Entering control loop.")
+    snapshot = state.get_joint_snapshot()
+    for jdef in JOINT_DEFS:
+        motor_id = jdef["motor_id"]
+        joint = snapshot.get(motor_id)
+        low, high = position_range(jdef)
+        if joint is None or not joint.homed:
+            print(f"[CTRL]   {jdef['label']}: NOT COMMANDED — never reached "
+                  f"homed=True, so the control loop will skip it every cycle")
+            continue
+        print(f"[CTRL]   {jdef['label']}: at {joint.actual_rev * 360:+7.2f}° "
+              f"target {state.get_target(motor_id) * 360:+7.2f}° "
+              f"range [{low * 360:+.1f}, {high * 360:+.1f}]° "
+              f"{'enabled' if joint.enabled else 'DISABLED'}")
 
     # ── Phase 3: Main control loop ───────────────────────────────────────
 

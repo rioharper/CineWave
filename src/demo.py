@@ -133,7 +133,12 @@ _WRIST_SHAPES = (
 _SWEEP_SHAPES = (
     (0.0,  0.500,  1.000,  0.500, -0.222, -0.556, -0.267, 0.0),   # rise and fall
     (0.0, -0.333, -0.667, -1.000, -0.237, -0.015,  0.178, 0.0),   # counter, mirrored
+    (0.0,  0.333,  0.667,  1.000,  0.237,  0.015, -0.178, 0.0),   # late fall
 )
+# Three, because there are three high-reduction joints and two shapes made J1
+# and J3 draw the identical curve once J3 stopped being one-directional. The
+# third is the second's mirror, so it costs nothing in excursion-per-peak (3.474
+# either way) and buys back the "six independent curves" this file is for.
 
 # The same idea for a joint that travels only one way from its rest pose, where
 # half of every shape above would be clipped flat against the near end. One

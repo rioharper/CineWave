@@ -890,14 +890,20 @@ async def _apply_zero(controller, stream, entry: JointTravel) -> JointTravel:
 
     await _stamp_servopos(stream, entry)
     await controller.set_stop()
-    return entry
 
+    # These four lines used to sit AFTER the return below them, i.e. never ran.
+    # A successful zeroing is the one outcome this tool had no words for: every
+    # failure path raises with an explanation, and success printed only
+    # _stamp_servopos's one-liner about RAM. Moved above the return 2026-08-16,
+    # after an operator hitting the not-on-the-mark refusal had no way to tell
+    # what a good run was supposed to look like.
     low, high = entry.limits()
     print(f"\n{entry.label} is zeroed on its mark.")
     print(f"  travel  {low:+.5f} .. {high:+.5f} joint rev "
           f"({_deg(low):+.2f} .. {_deg(high):+.2f} deg)")
     print("  This holds until the controller loses power. Zero again after "
           "any power cycle.")
+    return entry
 
 
 # ─── show ────────────────────────────────────────────────────────────────────

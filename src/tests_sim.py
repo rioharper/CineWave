@@ -118,9 +118,17 @@ class Rig:
             lambda: all(j["motor_id"] in self.state.get_joint_snapshot()
                         for j in JOINT_DEFS),
             5.0, "the control loop to register its joints")
+        # Confirm FIRST, then wait for homed — which is the reverse of what
+        # this used to do, and the reverse is the point. An unsurveyed
+        # manual-home joint is now left de-energised for the placement and only
+        # becomes `homed` once the operator confirms, because `homed` is what
+        # _hold_positions() acts on and holding was what fought the hand doing
+        # the placing. Waiting for `homed` before confirming therefore waits
+        # forever. The flag is sticky, so setting it before phase 0 reaches its
+        # wait loop is safe rather than a race.
+        self.state.confirm_manual_home()
         wait_until(lambda: self.joint(MANUAL_HOME_MOTOR_ID).homed, 10.0,
                    f"J{MANUAL_HOME_MOTOR_ID} to come up in phase 0")
-        self.state.confirm_manual_home()
         wait_until(self.state.is_homing_complete, 40.0,
                    "homing to complete")
 
@@ -222,6 +230,57 @@ def test_startup_and_homing():
                     f"bounds the wrong arc by "
                     f"{raw_limit - true_center - declared:+.4f} rev, more than "
                     f"the {slack:.4f} the centering tolerance allows")
+
+
+def test_manual_home_joint_is_free_while_being_placed():
+    """The elbow must not be driven while the operator is positioning it.
+
+    Phase 0 used to `d rezero 0` at the power-up pose and then hold the joint
+    there at its full torque budget — 25 Nm on J3 — while the status line read
+    "Position J3 by hand, then click Confirm J3". Pushing the joint made the
+    servo push it straight back, which is what an operator at the machine
+    reported on 2026-08-16 as the elbow "going in the opposite direction".
+
+    The instruction and the behaviour disagreed, and the behaviour won. Zero is
+    now taken AT the confirmation, which is the only moment "where the operator
+    put it" is knowable.
+    """
+    motor_id = MANUAL_HOME_MOTOR_ID
+    with Rig() as rig:
+        wait_until(
+            lambda: all(j["motor_id"] in rig.state.get_joint_snapshot()
+                        for j in JOINT_DEFS),
+            5.0, "the control loop to register its joints")
+
+        # Deliberately NOT confirming: this is the placement window.
+        joint = sim.joint(motor_id)
+        time.sleep(0.6)                      # let phase 0 reach its wait loop
+        assert not rig.joint(motor_id).enabled, (
+            "the joint reports itself powered while the operator is being told "
+            "to move it by hand")
+
+        origin = joint.raw
+        placed = origin + 0.02               # the operator moves it 7.2 deg
+        joint.raw = placed
+        time.sleep(0.8)
+
+        # Gravity droop still acts — that is the simulator being honest about
+        # an unpowered joint — so this asserts the joint did not get DRIVEN
+        # BACK, rather than that it held perfectly still.
+        assert abs(joint.raw - placed) < abs(joint.raw - origin), (
+            f"J{motor_id} was pushed from {placed:+.5f} back toward its "
+            f"power-up pose {origin:+.5f} and is now at {joint.raw:+.5f} — "
+            f"the placement hold is fighting the operator again")
+
+        rig.state.confirm_manual_home()
+        wait_until(lambda: rig.joint(motor_id).homed, 10.0, "confirmation")
+
+        # Confirming is what makes the placed pose zero, and what starts the
+        # hold. Both, and in that order.
+        assert rig.joint(motor_id).enabled
+        assert abs(rig.joint(motor_id).actual_rev) < 0.01, (
+            f"zero was not taken at the placed pose: it reads "
+            f"{rig.joint(motor_id).actual_rev:+.5f}")
 
 
 def test_slider_tracking_and_slew_limit():

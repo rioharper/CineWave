@@ -1890,6 +1890,40 @@ defaults, and it looks reviewed. When a joint's number has no measurement behind
 so where the number is, and prefer the fastest speed the joint has actually been driven
 at over the fastest somebody imagined it might go.
 
+### Addendum 2026-08-16 — the same shape again, in `design_torque`
+
+Raising J1 and J2 from 60 to 100 Nm (the operator having found 60 insufficient to jog
+either joint) turned up the torque version of exactly this. `joint_torque_limit()` clamps
+`design_torque` against **`MOTOR_PEAK_TORQUE * gear_ratio`** = 136 Nm at 80:1 — a check
+that is real, is tested, and **can never fire at any value this machine uses.** The limit
+that actually binds is `servo.max_current_A`, which `config.py` could not see:
+
+| | cap | delivers | declared |
+|---|---|---|---|
+| J1, before | 35 A | **79.5 Nm** | 60 Nm — generous by luck |
+| J1, had nobody checked | 35 A | **79.5 Nm** | **100 Nm — a fifth of it swallowed in silence** |
+| J1 / J2, now | 45 A | 102.2 Nm | 100 Nm |
+
+So the guard was in the wrong place: it defended against a number the motor cannot make,
+while the number the *controller* would not make went unexamined. `current_cap_shortfall()`
+now checks the binding one at startup, as a note rather than a refusal, on the same
+argument `travel_disagreement()` uses — a joint quietly weaker than declared is not a
+hazard, it is a lie, and the fix is to make it audible.
+
+**Two second-order lessons, both cheap:**
+
+*A cap that is too high is not safe by default.* J2 sat at the stock 100 A, which is not a
+torque limit at all here (227 Nm, past the motor's own 136) and permits **511 W** of
+winding dissipation. Bringing it *down* to 45 A gave it a real torque ceiling and removed
+a thermal hazard in the same edit. Unmeasured is the category, not high or low.
+
+*The advice a check prints must satisfy the check.* The first version of the message said
+"raise the cap to >= 44 A", from rounding 44.014 — and 44 A delivers 99.97 Nm against a
+100 Nm budget, so following the instruction exactly reproduces the warning. That is
+Finding 38 recurring within hours of being written, caught this time by its own unit test
+rather than on the machine, because the test asserts the printed number clears the check.
+**Round advice in the direction that makes it true.**
+
 ---
 
 ## Finding 37 — The two files did not disagree, because only one of them was ever read
@@ -2181,6 +2215,66 @@ that is not the same as understanding why it does it. **This finding stays open.
 
 ---
 
+## Finding 40 — The instruction and the behaviour disagreed, and the behaviour won
+
+**Looked like:** the elbow "going in the opposite direction" whenever the operator tried
+to home it. Reported from the machine 2026-08-16, during the first real startup of the
+six-axis arm.
+
+**Actually was:** phase 0 doing exactly what it was written to do, in the wrong order.
+J3 has no hard stop, so its zero is wherever an operator puts it — and the sequence was:
+
+```
+d rezero 0                     <- take the CURRENT pose as zero
+...
+while not confirmed:
+    set_position(target=0, maximum_torque=25 Nm)   <- and hold it there
+```
+
+with the status line reading **"Position J3 by hand, then click Confirm J3"**. So the
+joint was zeroed on the pose the arm happened to power up in, and then defended that pose
+against the operator at the joint's entire torque budget. Push it, and 25 Nm pushes back.
+
+The two halves of the handshake were each individually sensible. Holding is right — an
+unheld elbow sags, and the wrist joints wait behind this gate precisely so they are not
+homed with the elbow somewhere unknown. Rezeroing is right — this joint has nothing else
+to reference. **The defect is entirely in the ordering**, and it is invisible reading
+either line on its own: "where the operator put it" is not knowable until they say they
+are done, so the rezero belongs at the confirmation and not before it.
+
+### Why the test suite covered this code and did not catch it
+
+`tests_sim.py` exercised phase 0 on every single one of its 22 integration tests. `Rig.bring_up()` ran it, waited for the joint, confirmed, and went on — green, every time, through the entire session that introduced the six-axis startup.
+
+It never put a hand in. The rig waited for `homed`, called `confirm_manual_home()`, and
+proceeded; **nothing ever tried to MOVE the joint during the window whose entire purpose
+is moving the joint.** The path had complete coverage and its reason for existing had
+none.
+
+That is the transferable part. A handshake exists so a human can do something in the
+middle of it, and a test that drives both ends without doing the something in between
+tests the sequence rather than the purpose. The new regression test hand-moves the
+simulated elbow during placement and asserts it is not driven back — which is the
+assertion that could have been written any time in the last two days.
+
+### Writing that test immediately found a second one
+
+With placement working, the test failed on its last line: after confirming, the joint
+reported `+0.02000` — precisely the offset it had been moved by. The rezero *had* taken;
+nothing re-read the joint afterwards. A rezero moves the frame the joint reports in, so
+every cached reading is stale by definition, and nothing else refreshes this joint until
+phase 3 — which is on the far side of J4's homing seek, several seconds later.
+
+So the GUI would show the pre-placement number for the whole of homing: exactly the
+window in which an operator is watching to find out whether their placement took. Fixed by
+querying once after the rezero. **A regression test written against a real symptom is
+worth more than its own assertion** — it lands in code nobody had reason to look at.
+
+**Takeaway:** when a UI string tells the operator to do something, something in the test
+suite should do that thing. Otherwise the string is a comment, and comments do not run.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -2381,6 +2475,17 @@ that is not the same as understanding why it does it. **This finding stays open.
 | 2026-08-16 | J6 `motor.resistance_ohm` still **0.062628** after a full session of position-loop work — unchanged from run 4, so no further drift. One point, not a trend reversal (Finding 32 stays open) |
 | 2026-08-16 | J5 found 40.6° from a parked centre — **operator confirmed they moved it by hand, so not a fault.** Two mechanical hypotheses had been tested and eliminated first: J6 driven hard moved it 0.00°, two J4 stop seeks moved it 0.01° |
 | 2026-08-16 | The asymmetry it exposed stands: J5 is deliberately hand-positionable (no stop to home against) and therefore equally easy to move by accident, with no survey to catch it. **J5 is now eligible for `travel.py survey`** — needs_homing is False |
+| 2026-08-16 | **J1 and J2 `design_torque` 60 → 100 Nm**, operator finding 60 insufficient to jog either joint under travel.py. Same evidence that took J1 30 → 60 the day before |
+| 2026-08-16 | **The cap was the binding limit, not the motor.** J1's `max_current_A` 35 A delivers 79.5 Nm, so a declared 100 would have been silently capped. Both joints now 45 A = 102.2 Nm (Finding 36 addendum) |
+| 2026-08-16 | J2's cap moved the other way, **100 A → 45 A**: gained a real torque ceiling, dropped permitted winding dissipation 511 W → 104 W. A cap that is too high is unmeasured, not safe |
+| 2026-08-16 | `current_cap_shortfall()` added — checks the binding limit at startup as a note, not a refusal, on travel_disagreement()'s argument |
+| 2026-08-16 | Its first message said 'raise to >= 44 A' from rounding 44.014, which delivers 99.97 against a 100 Nm budget — **Finding 38 recurring within hours**, caught by its own unit test this time |
+| 2026-08-16 | **J2's survey taken out of service** — the travel is good but the 'perpto J1' mark could not be re-found to the 0.18° the residual check demands, and §9 says a limit whose pose cannot be found describes nothing. J2 now runs ±10° about its launch pose |
+| 2026-08-16 | `travel.py`'s success summary found to be **unreachable code** after a `return` — every failure path explained itself, success printed almost nothing |
+| 2026-08-16 | **Phase 0 rezeroed J3 at the power-up pose then held it there at 25 Nm** while telling the operator to position it by hand. Reported from the machine as the elbow going the wrong way (Finding 40) |
+| 2026-08-16 | 22 integration tests exercised that code path every run and none put a hand in it — the rig confirmed without ever moving the joint the window exists to move |
+| 2026-08-16 | The regression test then found a second defect: **telemetry not re-read after the rezero**, so the GUI showed the pre-placement pose throughout homing |
+| 2026-08-16 | J5 vibration NOT reproducible from the bus: 0.011° position p-p is present with the motor OFF (encoder quantization), and J4 reads identically. Its encoder is rotor-side, upstream of the capstan — Finding 14's blind spot |
 
 ---
 
