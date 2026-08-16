@@ -399,10 +399,34 @@ order", which may need revisiting.
 The cost is real at operating speed.  Against a 60 Nm design torque at 9°/s,
 J1 has **19 Nm of useful torque one way and 10 Nm the other.**
 
-The non-invasive test is §7's technique: shift all 64 `motor.offset.N` by a
-small angle **in RAM** and re-measure the asymmetry.  If a shift flattens it the
-cause is commutation and the repair is a bare recalibration (§1); if no shift
-helps, it is mechanical after all and lives in the drive.
+**RESOLVED — the commutation offset is wrong by ~0.27 rad electrical.**  §7's
+technique settles it: shift all 64 `motor.offset.N` by a constant **in RAM** and
+re-measure.  The asymmetry tracks the shift monotonically, passes cleanly
+through 1.00x at −0.30 rad and inverts beyond it, which no mechanical cause can
+imitate:
+
+| shift, rad elec | + | − | ratio |
+|---|---|---|---|
+| −0.60 | 71.6 Nm | 56.5 Nm | 0.79x |
+| **−0.30** | **56.4** | **56.3** | **1.00x** |
+| 0.00 | 51.7 | 65.6 | 1.27x |
+| +0.20 | 49.8 | 74.5 | 1.50x |
+
+Re-running at half speed gives the same −0.23 to −0.30 rad, and a
+**speed-independent** correction means a fixed offset rather than an encoder
+lag: 0.27 rad elec = **2.2° mechanical** at 7 pole pairs.  The lag every joint
+has is only what turns that fixed error into a direction-asymmetric one.
+
+**The repair is a bare recalibration (§1), so it needs the drive off.**  Do not
+ship the hand-patched table — §7 says so and it still applies; the shift was a
+diagnosis, not a fix.
+
+**And note what did not catch it.**  `caltable` measured J1 at 1.08° harmonic
+content and passed it, because total RSS over k=1..7 is ripple *about the mean*
+and a constant offset moves the mean.  Every §8 check — hand-turn span,
+run-to-run slip diff, harmonic gate — looks at the table's shape and never at
+its absolute phase.  Driving the joint both ways and comparing is the only thing
+here that sees it.
 
 ### Two consequences for tuning
 

@@ -1240,6 +1240,109 @@ being correct at that boundary without saying so.
 
 ---
 
+## Finding 24 — Direction-asymmetric drag is a commutation measurement
+
+J1 needed more torque turning one way than the other, and the gap grew with speed:
+
+| output speed | + | − | ratio |
+|---|---|---|---|
+| 2.2°/s | 25.1 Nm | 28.1 Nm | 1.12x |
+| 18.0°/s | 54.4 Nm | 67.8 Nm | **1.25x** |
+
+J2, the identical HD-25 II, is symmetric to 1.02-1.05x across the same range.
+
+### Splitting it is what made it diagnosable
+
+Fitting each direction separately:
+
+```
+  +   T = 22.9 + 1.806 x (deg/s)
+  -   T = 24.8 + 2.464 x (deg/s)
+        ^^^^         ^^^^^
+     1.08x           1.36x
+```
+
+**A symmetric static term with an asymmetric speed term rules out the mechanical
+explanations.**  Grease, preload, a pinched flexspline and a rubbing part are all
+direction-blind — they do not care which way the output turns, and they show up in the
+intercept.  Only something that scales with speed *and* reverses with direction can do
+this.
+
+### Confirmed by shifting the offset table in RAM
+
+§7's technique — add a constant to all 64 `motor.offset.N`, RAM only, restore afterwards:
+
+| shift, rad elec | + | − | ratio |
+|---|---|---|---|
+| −0.20 | 53.5 Nm | 62.4 Nm | **1.17x** |
+| 0.00 | 51.7 | 65.6 | 1.27x |
+| +0.20 | 49.8 | 74.5 | **1.50x** |
+
+Monotonic, and the two directions move in **opposite** directions as the shift changes —
+one improving while the other degrades.  That is commutation, decisively.
+
+### The prediction that said it could not happen, and why it was wrong
+
+Before running it I argued the test would come back null: a constant offset `delta` gives
+torque per amp proportional to `cos(delta)`, cosine is even, so it must cost the same in
+both directions.  The argument is sound and the premise is not — it assumes the effective
+angle is `delta`.  It is `delta ± omega*tau`, because the encoder reading reaches
+commutation after a delay, and that term reverses with direction.  Asymmetry is
+first-order in it.
+
+I had dismissed a speed-dependent phase term by checking the current loop bandwidth
+(~1 kHz against 28 electrical Hz) and stopping there.  The relevant latency was
+encoder-to-commutation, which is a different number I never looked up.
+
+**Checking one candidate mechanism and concluding "therefore none" is not a proof.** The
+cheap experiment was available the whole time and would have settled it in ten minutes.
+
+### Fixed offset, not a lag — settled by re-running at half speed
+
+The shift that restores symmetry is the discriminator, because the two candidates predict
+different things about it:
+
+| | prediction | measured |
+|---|---|---|
+| encoder LAG (`omega*tau`) | shift halves with speed: −0.30 then −0.15 | — |
+| FIXED offset error in the table | shift is the same at any speed | **−0.30 at 18°/s, −0.23 to −0.30 at 9°/s** |
+
+**Speed-independent.**  So the error is a constant offset of about **+0.27 rad electrical
+= 2.2° mechanical** at 7 pole pairs, and the encoder lag — which every joint has — is
+merely what converts a fixed offset into a *direction-asymmetric* cost.  J2 and J3 do not
+show it because their offsets are right, not because they lack the lag.
+
+The symmetric part of the loss is small: `1 - cos(0.27)` is **3.6%**.  What hurts is the
+asymmetry it produces, which reached 1.27x.
+
+### `caltable`'s gate cannot see this, by construction
+
+J1 measured **1.08° of harmonic content and passed** the 2.5° gate while carrying a 2.2°
+constant offset error.  That is not a gate failure: total RSS over k=1..7 is ripple
+**about the mean**, and a constant offset moves the mean.  The two quantities are
+orthogonal and the tool measures only one of them.
+
+So a joint can hold a perfectly clean offset *table* that is bolted to the rotor at the
+wrong *angle*, and every check in §8 will pass it — the hand-turn span, the run-to-run
+slip diff, and the harmonic gate all look at shape, never at absolute phase.  **The only
+thing that caught it was driving the joint in both directions and comparing.**
+
+### The correlation, still unexplained
+
+**J1 is the only joint carrying `motor.phase_invert = 1`** — J2, J3 and J4 are all 0 — and
+it is the only joint with an offset error.  All three share identical `pll_filter_hz`
+(200), `cpr` (16384) and `sources.0.sign` (1), so the invert flag is the only
+configuration difference on the machine.  Whether it is a cause or a coincidence is not
+established.  §1 records it as "not a fault, just a different winding order"; if a
+recalibration returns `phase_invert 1` and the offset error with it, that answer needs
+revisiting.
+
+**Takeaway:** friction measured in one direction is not friction. Measure both, fit them
+separately, and the split between intercept and slope tells you whether to reach for a
+spanner or a calibration.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -1340,6 +1443,16 @@ being correct at that boundary without saying so.
 | 2026-08-15 | `travel.py` now relieves a confirmed stall and refuses to be pushed back into it for 1.2 s |
 | 2026-08-15 | `TEMP_ABORT` 70 → 85, worth 5 °C not 15: `servo.fault_temperature` is 75 and faults first |
 | 2026-08-15 | `servo.max_current_A` 100 → 35 on J1 — 100 A permitted 539 W and 230 Nm, neither of any use |
+| 2026-08-15 | J1's arm removed; drag measured against speed for the first time — **T = 30 + 0.9 x (deg/s)** at the joint |
+| 2026-08-15 | **J2 measures the same curve within 5%** — speed-dependent drag is the HD-25 II's own characteristic, not a fault |
+| 2026-08-15 | Breakaway only ever measured the intercept, and every torque budget on the machine was set against it |
+| 2026-08-15 | J1 velocity_limit 0.1 → 0.025 rev/s: at 36°/s drag was 63 Nm against a 60 Nm design torque |
+| 2026-08-15 | `travel.py` LEAD_SECONDS 0.4 → 1.5 — the lead clamp was what should have moved, not the joint's speed |
+| 2026-08-15 | **J1 direction-asymmetric, J2 not**: intercept 1.08x (symmetric) but slope 1.36x, ruling out grease and preload |
+| 2026-08-15 | Offset table shifted in RAM: asymmetry passes through **1.00x at −0.30 rad** and inverts beyond (Finding 24) |
+| 2026-08-15 | Correction is **speed-independent** → fixed offset error of ~0.27 rad elec = 2.2° mech, not an encoder lag |
+| 2026-08-15 | `caltable` passed J1 at 1.08° — its gate is ripple about the mean and is blind to a constant offset |
+| 2026-08-15 | Repair is a bare recalibration; J1 remains the only joint with `motor.phase_invert = 1` |
 | 2026-08-15 | J1's tuned config written to flash and verified by readback |
 | 2026-08-15 | **J4 moved out of the active JOINT_DEFS** — ratio 1.0 with no capstan made the whole arm uncommandable |
 | 2026-08-15 | **Finding 20 resolved**: `zero_residual` recorded in the survey, everything downstream moved into the controller's frame |
