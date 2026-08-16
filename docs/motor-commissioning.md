@@ -6,9 +6,11 @@ Derived from bringing up **J1 · Base** (motor id 1, mj5208 + moteus r4.11 + HD-
 drive attached, breakaway measured and PID tuned.  J1 was tuned **with the rest of the arm
 on it**, which makes it the first joint commissioned against a real travel limit rather
 than a free flange; §4c exists because of it.  Step 13, the travel survey, is
-outstanding on all three.  **J4 is complete through §4 step 6** and
-ready for its capstan — its magnet was found bonded but misaligned (Finding 17), re-seated,
-and now carries the cleanest offset table on the machine.  J5–J6 follow the same sequence.
+outstanding on all three.  **J4 is complete through §4 step 11**, capstan fitted and
+tensioned, everything still in RAM — its magnet was found bonded but misaligned
+(Finding 17), re-seated, and now carries the cleanest offset table on the machine.
+**J5 is complete through §4 step 6** and ready for its capstan.  J6 follows the same
+sequence.
 
 Three regimes now, not two.  J2 is high-friction, J3 is low-friction, and J4 is the first
 **low-reduction** joint — where a 5:1 capstan divides encoder error by 5 instead of 80, so
@@ -142,6 +144,39 @@ Things that do **not** fix a direction inversion:
 
 **Sequence for each remaining joint: calibrate bare → verify direction open-loop →
 then attach the transmission.**
+
+### When the calibration itself FAILS, read the resistance before the error string
+
+Added 2026-08-16 after J5.  A failing calibration names the encoder:
+
+```
+Error(s) calibrating: ['encoder not an integral multiple of phase, 0.164 > 0.1',
+                       'excessive error in curve fit |1.313| > 0.8']
+```
+
+That check compares the encoder against the phases and **can only name one of the two**.
+On J5 the encoder was fine and a motor phase lead was loose.  Two free diagnostics
+separate them, and neither needs any hardware:
+
+- **`motor.resistance_ohm`, against that motor's own history.**  It is measured at the
+  start of every calibration, before the stage that fails.  J5's six healthy runs sit at
+  **51.27 ± 0.43 mΩ**; with the lead loose it read 54.70 and 54.32 — seven to eight sd
+  out, and agreeing with each other.  Re-seating the lead put it back.  Two prior runs are
+  enough to establish the scatter, which is another reason §4 step 4 asks for two.
+- **Run the failing calibration twice.**  A geometric fault *reproduces* — J4's misaligned
+  magnet gave 11.71° three times to four significant figures.  J5's failure went
+  0.164 → 0.276 and its fit error 1.31 → 2.83, and a number that doubles between
+  consecutive runs is something making and breaking, not a geometry.
+
+Sensor telemetry contributes nothing here: `aux1` reported `spi active=True,
+checksum_errors=0` throughout, because a degraded gap still returns a well-formed angle.
+A clean sensor readout is not evidence against a sensor fault.
+
+**A failed calibration is destructive.**  `--calibrate` writes flash as it goes, so each
+failure leaves the controller worse than it found it — after three, J5 sat at
+`motor.poles = 2` with all 64 `motor.offset.N` zeroed, which is §7's "current in, heat
+out" case waiting to happen.  Treat the axis as undrivable until a calibration succeeds,
+and do not restore an old table to make it look healthy meanwhile.  See Finding 31.
 
 ---
 
@@ -283,6 +318,15 @@ inherits one.
    so treat this as the expected case, not the exception.**  Read `servopos` and
    `servo.max_voltage` at the same time — J3 also arrived with a stale
    `[-0.1, 1.5]` window and the stock 46 V ceiling (§2, §7).
+
+   **Read the gains too, not just the limits.**  Four controllers, four different
+   preconditions wrong, no two the same key — J5 arrived with
+   `servo.pid_position.kp = 15` left from an unrelated project.  A stale gain is
+   worse than a stale limit because it does nothing at all until a position loop
+   closes, and then it multiplies: the N² rescale at step 11 would have taken it
+   to 375 instead of 100, and nothing in the sequence would have said so.  The
+   cheapest form of this step is `moteus_tool -t N --dump-config` diffed against
+   a sibling controller, which is how J5's was found.
 1. Motor **bare** — nothing attached to the shaft
 2. Verify the encoder tracks the rotor: `python3 src/tune.py --id N encoder` (§8).
    Before calibration — calibration cannot detect a reference that moves, and
@@ -892,6 +936,20 @@ just a number:
 - **k=2 dominant** — the sensor's quadrature channels are unbalanced in gain or off 90°
   in phase, which is what a **tilted** magnet or a wrong **air gap** presents as.  Check
   the magnet sits flat and that the gap is in the 1.5-2.5 mm band above.
+
+**On a k=2, try the controller board before the magnet.**  The sensor is *on the r4.11*,
+so the air gap and the sensor's tilt are set by how the **board** sits, not by how the
+magnet is bonded — and re-seating a board is minutes, where re-bonding a magnet is
+disassembly plus cure time.  Added 2026-08-16 after J5, whose magnet was never in
+question (six calibrations, shift/scatter 0.045-0.34) and whose k=2 fell **1.59x** —
+2.65° → 1.71° total — from re-seating the board alone, with k=1 barely moving.  J4 needed
+the magnet; J5 did not.  Do the cheap one first and re-read the table before committing
+to the expensive one.
+
+Two cautions when you do move the board.  It is a connector-disturbing operation, so
+**re-read `motor.resistance_ohm` afterwards** — §1's note below, and Finding 31, which is
+J5 losing a phase lead to exactly this.  And a re-seat changes the geometry, so any table
+taken before it is now historical: re-calibrate rather than comparing across the change.
 
 `tune.py caltable` now **gates on this automatically**: total RSS harmonic content across
 k=1..7, converted to mechanical degrees, against `HARMONIC_LIMIT_DEG_MECH` (2.5°).  The
@@ -2235,3 +2293,235 @@ exceeding what was allowed.
 - `_step` in the sweep path still settles on a fixed 0.3 s timer (Finding 18).  A
   closed-loop step ends settled rather than coasting so the bug does not arise there, but
   revisit it if a sweep ever looks direction-dependent.
+
+---
+
+## J5 state as of writing
+
+### 2026-08-16, bare-motor stage — §4 steps 0-6 complete
+
+**J5 · Pitch** (motor id 5, controller serial `AC4AJFQwUBEgOTNO`, uuid
+`592647a2-a1c1-4ca2-b66f-7810ad97bf4c`, mj5208 + moteus r4.11, antagonistic capstan 5:1
+**not yet fitted** — shaft bare).  Second joint on `can1`.
+
+The joint is calibrated, its magnet is bonded and adequately aligned, and its direction
+is verified.  It is ready for the capstan at step 7.
+
+The session's one real fault was **not** the one the tooling named.  A loose motor phase
+lead presented as an encoder-versus-phase calibration failure, and the thing that
+identified it was the winding resistance — see Finding 31, and read it before believing
+any calibration error message on the joints still to come.
+
+#### Step 0 — the second-best-arrived controller, and a new category of wrong
+
+| key | arrived as | action |
+|---|---|---|
+| `id.id` | **5** | none — correct, as J4 |
+| `motor_position.rotor_to_output_ratio` | **1.0** | none — correct for the bare stage |
+| `servopos.position_min/max` | **nan / nan** | none — no stale window, no §7 trap |
+| `servo.max_voltage` | 46 | → **30** (§2) |
+| `servo.max_velocity` | **500** | → **50** (§2) |
+| `servo.max_current_A` | 100 | deferred — a per-joint cap belongs with the capstan (§9) |
+| `motor.poles` | 14 | consistent with mj5208 |
+| `motor.phase_invert` | 0 | same as J2, J3, J4 |
+| **`servo.pid_position.kp`** | **15** | **→ 4 before the N² rescale** |
+
+Both §2 protections were staged in RAM before the shaft was ever energized, then
+persisted by `--calibrate`'s own `conf write` (§6).  `servopos` was already NaN, so
+nothing bad went into flash alongside them.
+
+The `kp = 15` is new in kind.  Every previous surprise at step 0 has been a *limit*
+arriving wrong — a stale `servopos`, a pre-set ratio, a 46 V ceiling.  This is the first
+**gain** to arrive wrong, left over from an unrelated project on the same controller.  It
+is inert at the bare stage and does nothing until a position loop closes, which is
+exactly what makes it easy to carry: the N²=25 rescale would have started from 375
+instead of 100 and nothing in the sequence would have said so.
+
+**Step 0's rule is unchanged and this is a fourth instance of it: read all of them.**
+Four controllers have now arrived with a different precondition wrong each time, and no
+two have been the same key.
+
+#### `can1` is fully healthy now, and this is the first measurement that says so
+
+J4's session found and fixed the GPIO16/GPIO24 interrupt fault (§0, Finding 16), but it
+measured the fix on the joint that had exposed it.  J5 is the independent confirmation,
+and `can1` is now indistinguishable from `can0`:
+
+| | J5 on `can1` | J1 on `can0` | J4's session, `can1` |
+|---|---|---|---|
+| p50 | **0.56 ms** | 0.58 ms | 0.62 ms |
+| p99 | **1.47 ms** | 1.55 ms | 3.03 ms |
+| failures | 0 / 200 | 0 / 200 | — |
+
+The p99 asymmetry J4's session attributed to spi1 being the secondary bus did not
+reproduce.  The encoder run below sampled at **89.2 Hz**, in family with `can0`'s 92.5.
+Nothing on this bus needs to be treated as second-class.
+
+`can-bringup@can1` is still **enabled=disabled** — it is up because it was started by
+hand.  §0 says to enable it once J4-J6 are wired, which they now are; until that is done
+`can1` does not survive a reboot.
+
+#### §8 — the largest hand-turn span on the machine
+
+```
+2675 samples   span 4.6183 rev (1662.60 deg)   largest step 0.02353 rev
+```
+
+| | J5 | J4 | J3 | J2 | J1 pre-bond |
+|---|---|---|---|---|---|
+| span | **4.6183 rev** | 2.6128 | 3.689 | 1.866 | 0.18° |
+| largest step | 0.02353 | 0.01759 | 0.0157 | 0.0071 | — |
+
+The largest step is also the largest of the four, and it is not a discontinuity: at
+89.2 Hz, 0.02353 rev between samples is 2.1 rev/s of hand speed.  Read the step against
+the sample rate or it means nothing — J4's first run recorded a 0.988 rev "step" that was
+purely the 9.6 Hz sampling of a broken interrupt.
+
+#### The shipped table described a geometry that no longer existed
+
+| table | k=1 | k=2 | total RSS | at 5:1 |
+|---|---|---|---|---|
+| J5 **shipped** | **0.6656** | 0.5204 | **6.93°** | 83.1′ |
+| J5 first bare runs | 0.083-0.089 | 0.313 | 2.65-2.67° | 32′ |
+| J5 **current** | 0.066-0.069 | **0.197** | **1.71°** | **20.5′** |
+
+Saved as `cal/j5-caltable-preexisting.json`.  It fails the 2.5° gate at 6.93° and it is
+**k=1 dominant**, where every fresh run on this motor is k=2 dominant — a different
+defect entirely, not a worse version of the same one.  Two joints in a row have now had
+shipped tables that describe a mounting the motor no longer has, in opposite directions:
+J4's was 52x *better* than its fresh runs, J5's is 4x worse.
+
+§8's rule holds in both directions and is worth restating as a symmetry: **a shipped
+table is evidence about a geometry, not about this one.**  Save it, read it, and do not
+let it argue either way.
+
+#### The magnet is the best-bonded on the machine
+
+Three calibrations per state, compared index by index:
+
+| | shift | sd | ratio |
+|---|---|---|---|
+| J5 run 1→2 | +0.0003 rad | 0.0067 | **0.045** |
+| J5 run 2→3 | +0.0005 | 0.0039 | 0.13 |
+| J5 current 1→2 | +0.0018 | 0.0053 | 0.34 |
+| J5 current 2→3 | −0.0002 | 0.0026 | 0.08 |
+| J4, rigidly bonded | −0.0022 | 0.0133 | 0.17 |
+| J1, loose magnet | — | — | **15** |
+
+Six calibrations across two different sensor positions and the table reproduces every
+time.  **J5's magnet has never been in question**, which is worth stating plainly because
+the harmonic content below is a magnet-adjacent number and the two get conflated.
+
+#### Re-seating the CONTROLLER fixed a magnet-shaped fault
+
+The first three bare calibrations came back at **2.65-2.67°**, reproducible to four
+significant figures, k=2 dominant — §8's tilt-or-air-gap signature.  At 5:1 that is
+**32′ against a 30′ budget**, so it failed the gate, but only by 6%.
+
+The 2.5° limit was set 2x above the worst healthy joint (J2, 1.23°) and 4.7x below the
+observed fault (J4, 11.71°), and J5 landed in the middle of that untested gap.  Six
+percent over a limit calibrated on two points is not, by itself, an argument.  **The
+sibling comparison is:** J4 is the identical motor in the identical 5:1 wrist mount and
+sits at 0.324° since its re-seat, so 2.65° was demonstrably not the floor for this
+hardware.
+
+What resolved it is the part worth carrying forward.  **The sensor is on the controller
+board, so the air gap is set by how the board sits — not by the magnet.**  Re-seating the
+board alone, with the magnet untouched:
+
+| | before | after | change |
+|---|---|---|---|
+| k=1 | 0.0820-0.0887 | 0.0656-0.0694 | 1.25x |
+| **k=2** | **0.3121-0.3137** | **0.1965-0.1978** | **1.59x** |
+| total RSS | 2.647-2.673° | **1.708-1.724°** | 1.55x |
+| at 5:1 | 31.8-32.1′ | **20.5-20.7′** | — |
+| `fit_metric` | 15.4-16.2 | **13.1-13.7** | — |
+
+§8's k-diagnosis says k=2 dominant means *tilt or air gap* rather than centring, and it
+pointed at the right component: the fix was mechanical, on the board, and it left k=1
+nearly unchanged while moving k=2 by 1.6x.  **A k=2-dominant table on an r4.11 is a
+reason to look at the board's seating before touching the magnet's bond** — the cheaper
+intervention, and on this joint the correct one.
+
+The measurement scatter tightened alongside it, exactly as J4 recorded:
+
+| | `Kv` across three runs | spread |
+|---|---|---|
+| J5, worse gap | 267.45 / 289.07 / 308.76 | **15.4%** |
+| J5, current | 292.13 / 295.35 / 300.53 | **2.9%** |
+| J4, after re-seat | 295.82 / 297.16 / 299.31 | 1.2% |
+
+That is the second joint on which **a better-positioned magnet produced a more
+repeatable table, not merely a better one.**  J4's section noted it and closed an 11% `Kv`
+outlier "by disappearance"; J5 reproduces the effect at 5x the amplitude, which makes it
+a rule rather than an anecdote.  A wide `Kv` spread across repeat calibrations is worth
+treating as a symptom in its own right.
+
+#### Where this leaves the budget
+
+20.5′ against J5's 30′ budget is **32% margin**, and the gate passes.  It is still 5.3x
+J4's 0.324°, so more is available from further work on the board's seating — but it is no
+longer required, and the capstan is the next thing that matters.
+
+#### Direction — correct, with an asymmetry to re-check after the capstan
+
+```
++0.100 Nm -> net +0.666 rev, mean vel +6.793 rev/s, |q| 2.66 A
+-0.100 Nm -> net -0.532 rev, mean vel -5.979 rev/s, |q| 2.64 A
+direction OK: +torque -> +position, both directions broke away
+```
+
+Bus 24.00 V throughout, board 33 → 35 °C.
+
+The terminal speeds differ **1.14x** at currents that differ 0.8%, and it read 1.12x
+before the board was re-seated — so it is stable across a 1.55x change in table quality
+and is not a commutation artifact of the offset table.  Two reasons not to act on it yet:
+
+- J4's identical-looking 1.35x asymmetry was **withdrawn** — it was Finding 18's fixed
+  settling timer, not the plant.  That is fixed (`_wait_for_rest`), and J4 now reads
+  1.01-1.05x through the same code path, so J5's 1.14x is not the same bug.  But it is a
+  reminder that this probe has been wrong about exactly this before.
+- A free rotor's terminal speed is set by windage, cogging and bearing drag, none of
+  which this probe controls.  It is a direction *gate*, not a drag measurement.
+
+**The real test is Finding 24's technique** — closed-loop velocity at steady current
+across several speeds, fitted per direction — and it needs the capstan on.  Run it at
+step 10 and compare the intercept against the slope: a symmetric intercept with an
+asymmetric slope is a commutation offset, and J1 is the worked example.
+
+#### Current state, in flash
+
+```
+rotor_to_output_ratio 1.0       servopos [nan, nan]
+Kv 300.53   resistance 0.0516   fit_metric 13.06   poles 14   phase_invert 0
+max_voltage 30                  max_velocity 50    max_current_A 100
+pid_position kp 15 (STALE -- set 4 before the N^2 rescale)
+harmonic content 1.710 deg mech (k=1 0.0684, k=2 0.1965) = 20.5' at 5:1
+```
+
+**§4 steps 0-6 are complete.**  Encoder verified, magnet bonded and adequately aligned,
+direction correct, bus protection set and persisted.
+
+#### Next — fit the capstan, then §4 steps 7-12
+
+J4 ran this same path on 2026-08-15 and its section records where the written order was
+wrong.  Both corrections apply here:
+
+1. Fit and tension the antagonistic pair.  Measure how unequally the two cords give
+   *before* tensioning — J4's differed 6.96° against 1.12° and that asymmetry is still
+   open, so a second data point is worth having.
+2. `conf set servo.pid_position.kp 4` — undo the inherited gain **before** rescaling, or
+   step 5 lands on 375.
+3. `conf set motor_position.rotor_to_output_ratio 0.2`, verify by readback (§3).  **This
+   moves the position reference** — Finding 25 — so any `servopos` computed before it
+   brackets nothing after.  Read where the rotor actually parked, then write the window.
+4. `conf set servo.max_velocity 10` — §2's table: 10 output rev/s is 50 at the rotor.
+   Setting the ratio without restating this is Finding 28, and it has been inert on
+   J1-J3 ever since.
+5. `check` **without** `--bare`, with a generous `--max-excursion`.  Expect §5's
+   cogging-dominated regime — absolute spread is the gate, `max/min` is the artifact —
+   and expect J4's 0.020-0.060 Nm at the rotor.  45° was not enough room on J4.
+6. Rescale PID by N² = **25x**, then tune.
+7. Only then `homing.py --id 5 --measure`, which needs gains that hold before it can
+   centre anything.  J4's section is explicit that the written order has this backwards.
+8. `conf write`, with `servopos` set NaN first (§9).

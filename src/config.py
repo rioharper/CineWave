@@ -249,6 +249,23 @@ JOINT_DEFS = [
 # living only in RAM is what proves a joint was zeroed on this power cycle;
 # flashing them makes that evidence permanent and therefore worthless. Set them
 # NaN before `conf write`.
+#
+# J5 COMMISSIONED THROUGH §4 STEP 6 on 2026-08-16 — bare motor, encoder verified
+# (4.6183 rev hand-turn span), magnet bonded and aligned to 1.71 deg of harmonic
+# content (20.5' at 5:1, against a 30' budget), direction correct, max_voltage 30
+# and max_velocity 50 written to flash. Its capstan is NOT fitted, so its
+# controller still carries rotor_to_output_ratio 1.0 in flash against the 0.2
+# below, and the preflight deadlock described above applies to it exactly as it
+# did to J4. IT STAYS HERE for the same reason.
+#
+# Two values below are still unmeasured and must not be trusted on hardware:
+# hard_stop_to_center is a guess (see above), and position_min/max are declared,
+# not surveyed. Homing measures both once the capstan is on.
+#
+# One landmine specific to J5: its controller arrived with
+# servo.pid_position.kp = 15, inherited from an unrelated project rather than
+# from the firmware default of 4. Set it to 4 BEFORE the N²=25 rescale at §4
+# step 11, or the rescale lands on 375. See docs/motor-commissioning.md §4 step 0.
 
 STAGED_JOINT_DEFS = [
     {

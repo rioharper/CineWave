@@ -1573,6 +1573,78 @@ measured, not against its own internal consistency.
 
 ---
 
+## Finding 31 — A loose phase lead reads as an encoder fault, and the resistance says otherwise
+
+**Looked like:** the encoder.  J5's controller board was re-seated to improve its air gap,
+and calibration stopped working:
+
+```
+Error(s) calibrating: ['encoder not an integral multiple of phase, 0.164 > 0.1',
+                       'excessive error in curve fit |1.313| > 0.8']
+```
+
+Both messages name the encoder, and §8 quotes mjbots citing *"encoder not an integral
+multiple of phase"* as a way an unbonded magnet fails loudly.  The board carrying the
+sensor had just been moved.  Everything pointed one way.
+
+**Actually was:** a motor phase lead that had not gone back on properly when the board came
+off.  Nothing to do with the encoder at all.
+
+**What separated them**, and it is a number that costs nothing because every calibration
+measures it before the stage that fails:
+
+| | `motor.resistance_ohm` |
+|---|---|
+| three runs before the board was touched | 0.05149 / 0.05041 / 0.05154 |
+| **two runs with the lead loose** | **0.05470 / 0.05432** |
+| three runs after re-seating the lead | 0.05100 / 0.05156 / 0.05161 |
+
+The six healthy runs sit at **51.27 ± 0.43 mΩ**.  The two faulted ones are **+3.4 and
++3.1 mΩ, seven to eight standard deviations out**, and they agree with each other.  Three
+milliohms of new series resistance appearing exactly when a connector was disturbed is a
+connector, and putting it back put the resistance back.
+
+**The second discriminator is reproducibility, and it points the same way:**
+
+| attempt | "not an integral multiple of phase" | curve fit error |
+|---|---|---|
+| 1 | 0.1644 | 1.313 |
+| 2 | **0.2762** | **2.827** |
+
+A **fixed geometric fault reproduces.**  J4's misaligned magnet returned 11.71° three
+times to four significant figures; J5's own air-gap error returned 2.647-2.673° across
+three runs.  A number that doubles between consecutive runs is not a geometry — it is
+something making and breaking.  The calibration sweep pushes current through the phases to
+walk the rotor and reads where the rotor went; if one phase's contact varies, the rotor
+does not go where the sweep assumes, and the fit fails by a different amount each time.
+
+**Why the error message cannot be trusted here.**  The encoder-to-phase check compares two
+things and can only name one of them.  It is the same structural problem as §4's leftover
+gear ratio making `tune.py encoder` report `ENCODER NOT TRACKING` on a healthy motor: a
+comparison that fails tells you the two sides disagree, not which side moved.  The
+resistance is an *independent* measurement of the phase side, which is why it settles it.
+
+**What the sensor telemetry contributed: nothing, and that is worth knowing.**  `aux1`
+reported `spi active=True, checksum_errors=0` and `motor_position` source 0 was live with
+no error throughout.  A degraded air gap still returns a well-formed angle — the sensor
+does not know it is wrong — so a clean sensor readout is not evidence against a sensor
+fault, and it was not what cleared the encoder here.
+
+**Every failed attempt leaves the controller unusable.**  After three failures J5 sat at
+`motor.poles = 2` (from 14) with all 64 `motor.offset.N` zeroed.  Energizing that is §7's
+"current in, heat out" case on a motor the firmware thinks has one seventh of its poles.
+`--calibrate` writes flash as it goes, so a failed calibration is a *destructive* one:
+budget for the joint being undrivable until a calibration succeeds, and do not restore a
+stale table to make it look healthy in the meantime.
+
+**Takeaway:** when a calibration fails, read `motor.resistance_ohm` against that motor's
+own history before believing the error string.  Two runs establish the scatter; three
+milliohms is well outside it.  **And run a failing calibration twice** — whether the
+failure reproduces is a free diagnostic that separates geometry from intermittency, and
+it costs one minute.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -1701,6 +1773,19 @@ measured, not against its own internal consistency.
 | 2026-08-15 | **§9's lattice compensation verified on a capstan**: 16.43° snap compensated, zero **0.96° from true centre** |
 | 2026-08-15 | `homing.py` stamps limits around the centring stop, putting one 3.02° past the hard stop (Finding 30) |
 | 2026-08-15 | `config.py` 0.22 and `homing.py` 0.16 both replaced by the one measured 0.1715 |
+| 2026-08-16 | J5 found on `can1` at id 5, `ratio` 1.0 and `servopos` NaN — first controller to arrive with a stale **gain** (`kp` 15) rather than a stale limit |
+| 2026-08-16 | **`can1` measured equal to `can0`** — p50 0.56 vs 0.58 ms, p99 1.47 vs 1.55, 200/200 clean; J4's residual spi1 p99 asymmetry did not reproduce |
+| 2026-08-16 | J5 encoder verified: **4.6183 rev span (1662.6°)** at 89.2 Hz, the largest on the machine |
+| 2026-08-16 | J5 shipped table saved at 6.93°, **k=1 dominant** — a different defect from every fresh run on the same motor (k=2) |
+| 2026-08-16 | J5 first bare runs 2.647-2.673°, reproducible to 4 s.f., 32′ at 5:1 against a 30′ budget — failed the gate by 6% |
+| 2026-08-16 | **Re-seating the CONTROLLER moved k=2 by 1.59x** with the magnet untouched — 2.65° → 1.71°, 20.5′ at 5:1 |
+| 2026-08-16 | **Calibration failed three times after the board re-seat**; `motor.poles` left at 2 and all 64 offsets zeroed |
+| 2026-08-16 | **Loose motor phase lead found by winding resistance** — 54.7/54.3 mΩ against a 51.27 ± 0.43 mΩ history, 7-8 sd out (Finding 31) |
+| 2026-08-16 | Calibration errors found **non-reproducible** (0.164 → 0.276, fit 1.31 → 2.83) — intermittency, where a geometry repeats |
+| 2026-08-16 | Lead re-seated: resistance back to 51.0-51.6 mΩ, `fit_metric` 15.4-16.2 → **13.1-13.7**, three clean runs |
+| 2026-08-16 | J5 `Kv` spread **15.4% → 2.9%** across the gap improvement — second joint where alignment bought repeatability, not just accuracy |
+| 2026-08-16 | J5 direction verified bare, 0.100 Nm → 6.79 / 5.98 rev/s; **1.14x asymmetry survives a 1.55x table improvement** |
+| 2026-08-16 | **J5 complete through §4 step 6**, ready for its capstan |
 
 ---
 
@@ -1760,16 +1845,34 @@ measured, not against its own internal consistency.
 - ~~**J3 gear ratio unverified.**~~ **Closed 2026-08-14** — checked off the drive's label,
   the HD-17 is 80:1. The controller's `0.02` (1/50) was a stale wrong number, not evidence
   about the drive.
-- ~~**Are J3–J6's magnets bonded?**~~ **Partly closed.** J3 and J4 are bonded and verified
-  (J4 needed re-seating for *position* — Finding 17 — which is a different question the
-  bonding tests cannot answer). **J5 and J6 remain unknown**; check before each goes into a
-  housing, not after.
+- ~~**Are J3–J6's magnets bonded?**~~ **Partly closed.** J3, J4 and J5 are bonded and
+  verified (J4 needed re-seating for *position* — Finding 17 — which is a different
+  question the bonding tests cannot answer). J5 is the best-bonded of the four, holding
+  across six calibrations and two different sensor positions at a shift/scatter ratio of
+  0.045-0.34. **J6 remains unknown**; check before it goes into a housing, not after.
 - **The lattice correction is unverified on a capstan joint.** `homing.py`'s compensation
   is derived from the 80:1 measurement and the mechanism, and 5:1 puts the worst-case snap
   at 36°. Verify on J4 when the capstan is fitted, before trusting a homed centre.
 - **J1's breakaway is now capped to a ±3.5° sample** (Finding 19). It is a valid number for
   the angles probed and it is not the revolution-wide uniformity figure §5 describes. Until
   the survey widens the budget, read it with `site_span_deg` beside it.
+- **J5 carries 5.3x J4's harmonic content and nobody knows why.** 1.710° against 0.324°,
+  same motor, same 5:1 wrist mount, both k=2 dominant. It passes the gate with 32% margin
+  so it is not blocking, but J4 is proof that the floor is much lower and the remaining
+  1.4° is unexplained. Worth one more attempt at the board's seating before the capstan
+  goes on, because it is far cheaper now than after.
+- **J5's direction probe reads 1.14x asymmetric** at 0.8% current difference, stable
+  across a 1.55x change in offset-table quality — so it is not the table. J4's
+  identical-looking 1.35x turned out to be Finding 18's settling bug, which is fixed, and
+  J4 now reads 1.01-1.05x through the same code. Either J5 has something J4 does not, or
+  the bare probe has a second failure mode. **Settle it with Finding 24's technique**
+  (per-direction fit of drag vs speed, intercept against slope) once the capstan is on.
+- **`servo.pid_position.kp` is 15 on J5**, inherited from an unrelated project. Harmless
+  until a position loop closes and then wrong by 3.75x — the N²=25 rescale would land on
+  375. Set it to 4 before step 11.
+- **`can-bringup@can1` is not enabled**, only started by hand. J4 and J5 are both on that
+  bus now, so a reboot currently loses two axes. §0 says to enable it once J4-J6 are
+  wired; they are.
 - **Did the joint physically rotate during the -157 rev event?** The number is
   fictional, but visual confirmation was never obtained.
 - **Why the supply tripped the first time.** Attributed at the time to an unrelated
