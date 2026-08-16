@@ -1343,6 +1343,236 @@ spanner or a calibration.
 
 ---
 
+## Finding 25 — Setting the gear ratio moved the joint 288°, and the joint never moved
+
+**Looked like:** J4's position jumping from −0.354 to −4.354 rotor rev the instant
+`motor_position.rotor_to_output_ratio` was set to 0.2.  Nobody touched the arm.
+
+**Actually was:** the reduction change re-derives the multi-turn position, and the
+reference lands an **integer number of rotor turns** away.  Measured at exactly
+**−4.000031 rotor rev**, with the joint clamped in place and reading stable to 1e-5
+across five queries.
+
+**Why it matters at 5:1 and did not at 80:1:**
+
+| joint | one rotor turn, at the joint | shift as a fraction of travel |
+|---|---|---|
+| J1-J3 | 4.5° | ~2% of a 20° travel — looks like noise |
+| **J4** | **72°** | **288° against 123° of total travel** |
+
+The `servopos` window had just been computed from a hand survey taken *before* the ratio
+change.  Written afterwards it bracketed nothing — the joint sat **248°** outside it, and
+every `set_position` would have faulted 39 and delivered zero torque, which §7 records as
+costing a full session the first time it was met.  It was caught only because the tool
+prints the position after setting the ratio, and the number was absurd.
+
+**The rule:** offsets survive the change and absolute positions do not.  The hand survey
+was still usable because what was kept from it was *distance to each stop from the pose
+the joint was standing in*, and a difference of two positions in one frame is unaffected.
+
+**Takeaway:** re-read the pose after §4 step 8, always. A limit computed before the ratio
+change is a limit for a joint that no longer exists — and on a low-reduction axis the
+error is larger than the entire travel, so it cannot be absorbed.
+
+---
+
+## Finding 26 — Every probe assumed the joint would stop itself
+
+**Looked like:** the excursion guard reporting that a breakaway probe had walked J4
+**83°** past a 25° budget, and the joint sitting against its hard stop.  The guard is the
+thing that exists to prevent that.
+
+**Actually was:** `set_stop` ends the torque, it does not end the motion.  Every probe in
+`tune.py` was written against harmonic drives, which stop themselves within a few degrees
+because breakaway is 0.26-0.32 Nm at the rotor.  J4 breaks away at **0.025** and coasts.
+The guard was never given a chance: `_breakaway` returned immediately after `set_stop`,
+so the coast happened *between* probes with nothing sampling it, and the guard's first
+look was the next probe's first sample — by which point the travel had already happened.
+
+**It was Finding 18 for the third time.**  `_open_loop` had been given `_wait_for_rest`;
+`_breakaway` kept a fixed `sleep(0.25)`, so `start` was captured against a still-moving
+joint, the displacement it measured understated the real one, and the torque ramp kept
+climbing past the value that had already broken the joint away.  The J4 notes had flagged
+`_step` as the remaining instance.  There were two.
+
+**The fix, and the two things it had to get right:**
+
+- *Brake, do not wait.*  A damping torque, computed in Python and commanded as
+  feedforward in the same `kp_scale=0/kd_scale=0` mode the probes already use — not
+  handed to the firmware as a `kd_scale`, because `kd` is per-joint and spans **6400x**
+  between J1 and J4, so one scale factor is a mild damper on one joint and a bang-bang
+  oscillator on another.  A gain in rotor Nm per rotor rev/s means the same thing on
+  every axis.
+- *Do not let the guard interrupt the brake.*  `_Excursion.verify` aborts by calling
+  `set_stop`, so checking the budget mid-brake answers a joint travelling too far by
+  releasing the only thing slowing it down.  The brake runs to completion and is judged
+  afterwards, from a joint that is stationary.
+
+It is best-effort by design: a pure damper cannot stop a gravity-loaded joint — it
+settles where damping balances the load — so failing to reach rest falls back to the old
+coast-and-wait.  The first version insisted, and the simulator's J1 test caught it before
+any hardware did: *"WILL NOT BRAKE: still turning at 0.09 rotor rev/s."*
+
+**Takeaway:** a tool calibrated on stiff hardware encodes that stiffness as an
+assumption. "The probe travels about as far as the motion that triggered it" was never
+written down anywhere, and it was load-bearing in four places.
+
+---
+
+## Finding 27 — The probe sequence could not have completed at any budget
+
+**Looked like:** `check` aborting on J4 at 25°, then 20°, then 30°, then 45° — each time
+a little further into the sequence, which reads like a budget that is merely too small.
+
+**Actually was:** two independent arithmetic faults in where the breakaway sites are
+placed, neither of which can show up on a stiff joint.
+
+*The outermost site was aimed at the whole budget.*  Sites land at `0`, `+nudge`,
+`−2×nudge`, and `nudge` was set to `budget × SITE_SHARE` with `SITE_SHARE = 0.5`.  So the
+third site sat at **exactly the budget**, leaving nothing for the probe travel and the
+stop that follows it.  Raising the budget raises the site distance in proportion — the
+sequence was unfinishable at every budget, and the failures looked like progress because
+the earlier stages fit before the later ones did.
+
+*Each hop was measured from the wrong place.*  `_open_loop` stops after a distance
+measured from its own start, so `nudge × site` was added to wherever the previous probe
+finished rather than to the stage anchor.  Every probe leaves `PROBE_MOVE` plus its stop
+behind, and it accumulates:
+
+| joint | residue per probe, at the joint |
+|---|---|
+| J1-J3 through 80:1 | 0.2° — invisible |
+| **J4 through 5:1** | **3.6°** — compounds until the sites are nowhere near where the code says |
+
+The comment above that loop had described the intended layout correctly for years.  The
+code had never implemented it, and on 80:1 the difference was smaller than the noise.
+
+**Also fixed the reporting:** `check` now prints where each site actually landed against
+where it aimed (`site 1 at +10.94 deg from the anchor (aimed +7.50)`).  The overshoot had
+been real all along and nothing displayed it, which is why it was diagnosed as a budget
+problem four times.
+
+**Takeaway:** when a guard fires repeatedly and raising the limit moves the failure
+later, the limit is not the problem. A number that is *derived* from the budget cannot be
+made to fit inside it by raising the budget.
+
+---
+
+## Finding 28 — The bus protection turned itself off, and it has been off for three joints
+
+**Looked like:** nothing.  This one never presented at all.
+
+**Actually was:** §2 sets `servo.max_velocity 50` to bound regeneration, and it is set
+during the **bare-motor** stage while `rotor_to_output_ratio` is still 1.0 — so it means
+50 *rotor* rev/s.  §4 step 8 then sets the ratio, and `max_velocity` is in the
+controller's own frame, so the same stored 50 silently becomes 50 **output** rev/s:
+
+| joint | ratio | `max_velocity` | what it actually limits |
+|---|---|---|---|
+| J1 | 0.0125 | 50 | **4000 rotor rev/s** |
+| J2 | 0.0125 | 50 | **4000 rotor rev/s** |
+| J3 | 0.0125 | 50 | **4000 rotor rev/s** |
+| J4, corrected | 0.2 | **10** | 50 rotor rev/s |
+
+Read off the live controllers, all three.
+
+**Confirmed by experiment rather than by reading**, because the first attempt proved
+nothing and looked like it had: setting `max_velocity` to 0.05 on J4 and commanding 0.20
+gave 0.2029 output rev/s with a clean fault register, which is neither hypothesis.  The
+reason is that `max_velocity` is **not a clamp** — it derates available torque linearly,
+reaching zero at `max_velocity + servo.max_velocity_derate`, and the derate is **2.0**.
+At 0.20 against a limit of 0.05 the joint kept 92.5% of its torque.  Narrowing the derate
+to 0.05 makes the test discriminate:
+
+| | predicted cap | measured |
+|---|---|---|
+| if rotor-referenced | 0.010-0.020 output rev/s | |
+| if post-ratio | 0.050-0.100 output rev/s | **0.1378** |
+
+with fault register 96 (`max_velocity` limiting) asserted throughout.  Post-ratio, ~10x
+away from the alternative.
+
+That derate band is the sting in the tail: even in the correct frame this is a soft
+protection, so §2's `max_velocity 50` never bit hard — it only began removing torque
+above 50 and did not reach zero until 52.  The units error made it 80x worse; it was
+never the hard ceiling the §2 text implies.
+
+§3 lists the two settings whose units the ratio change moves — `servopos` and the PID
+gains — and this is a third that nobody noticed because **it protects against something
+that has not happened since.**  §2 itself
+explains why: "this trap is masked by a stiff transmission... it only appeared once the
+motor was bare."  An HD-25 II cannot be back-driven anywhere near a speed that regenerates,
+so the protection being inert costs nothing on J1-J3 — and J4/J5, at a tenth the
+friction and a sixteenth the reduction, are where that stops being true.
+
+**Takeaway:** a setting whose units change is a setting that has to be restated, and the
+ones that are easiest to miss are the ones guarding against a failure the current
+hardware cannot produce. It reads as "no problem here" for exactly as long as it takes to
+build the joint that can.
+
+---
+
+## Finding 29 — The fault register reported a limit, and the reader called it a fault
+
+**Looked like:** `RuntimeError: fault 102` while seeking J4's positive hard stop, aborting
+a measurement mid-run.
+
+**Actually was:** an instrument bug, mine, written this session.  moteus reports
+*output-limit reasons* in the fault register — 96 is `servo.max_velocity`, 102 appears
+while torque is being limited against a stop — and the controller never left mode 0.  The
+ad-hoc seek checked `if values[FAULT]:` and treated an informational code as fatal.
+
+The irony is that `tune.py` already knew, in a docstring on `_guard`:
+
+> *Fatality is decided by MODE, not by the fault register being non-zero... Treating a
+> limit code as a fault aborts a perfectly good probe; treating a real fault as a limit
+> drives into it.*
+
+Written after an earlier joint hit the same thing, and then not used, because the seek
+was a throwaway script rather than a stage in the tool that owned the lesson.  Re-running
+it through `tune._guard` completed both directions with 102 present throughout.
+
+**Takeaway:** the value of a hard-won convention is zero in the script that does not
+import it. When a session writes a one-off to drive hardware, the guard is the part to
+reuse, not the part to re-derive.
+
+---
+
+## Finding 30 — Homing stamps limits it did not measure
+
+**Looked like:** a clean homing run.  J4 sought its stop, compensated the rezero snap,
+centred, and wrote `servopos`.  Zero landed **0.96°** from the true mechanical midpoint,
+which is the mechanism working well.
+
+**Actually was:** the travel window it wrote is offset from the travel it found.  Seeking
+both stops again immediately afterwards:
+
+| | stop found | `servopos` stamped | |
+|---|---|---|---|
+| positive | +0.1741 | +0.1825 | **3.02° past the stop** |
+| negative | −0.1688 | −0.1593 | 3.44° short of it |
+
+The window is written as `±hard_stop_to_center` about `center_residual` — where the
+**centring move happened to stop** — so `centering_tolerance` becomes limit-placement
+error one for one.  At 0.01 rev that is 3.6°, and it lands asymmetrically: one side loses
+real travel, and the other side lets the firmware command the joint **into its own hard
+stop**, which is the limit's entire job to prevent.
+
+The seek measures the stop directly and the centre is derived from it by a position move
+with a tolerance on it, so the derived quantity was being used as the reference.  Stamping
+from the stop instead — `min = stop`, `max = stop + travel` — removes the centring
+tolerance from the answer entirely.
+
+**Why it stayed hidden on J1-J3:** they do not home.  §9 exists because they have no hard
+stop to home *to*, so this code had never run against a joint whose limits could be
+checked against a physical feature.
+
+**Takeaway:** homing produced a good zero and bad limits in the same run, and the good
+part is what everyone checks. Verify the output of a calibration against the thing it
+measured, not against its own internal consistency.
+
+---
+
 ## Running log
 
 | Date | Event |
@@ -1459,6 +1689,18 @@ spanner or a calibration.
 | 2026-08-15 | Zeroing now asserts the SAME lattice point the survey reached, which is a stronger check than "rezero returned 0" |
 | 2026-08-15 | `homing.py` compensates both rezero snaps — the lattice is **72° on a 5:1 capstan**, against J4's 79° centring offset |
 | 2026-08-15 | `sim.py` models the lattice, so the tests now run against a device that refuses the way the firmware does |
+| 2026-08-15 | **J4's capstan fitted and tensioned** — §4 steps 7-11 complete, joint commandable |
+| 2026-08-15 | Ratio set to 0.2; reported position moved **−4.000031 rotor rev** with the joint untouched (Finding 25) |
+| 2026-08-15 | J4 direction verified through the transmission; breakaway **0.020-0.060 Nm at the rotor**, absolute spread 0.030 |
+| 2026-08-15 | `check` drove J4 into its hard stop — probes coast on a drive this free (Finding 26) |
+| 2026-08-15 | Probes now brake to rest under bounded damping; breakaway sites aimed from the anchor (Findings 26, 27) |
+| 2026-08-15 | §2's `max_velocity` found inert on J1-J3 since their ratios were set — 4000 rotor rev/s (Finding 28) |
+| 2026-08-15 | PID rescaled by N²=25; commanded ±5° moves track to **0.22-0.54°**, the friction ÷ kp residual |
+| 2026-08-15 | J4 travel measured by powered both-stop seek: **123.47°**, `hard_stop_to_center` **0.1715** joint rev |
+| 2026-08-15 | Capstan re-tensioned — powered travel 135.68 → 123.47°, i.e. 6.1° off `hard_stop_to_center` |
+| 2026-08-15 | **§9's lattice compensation verified on a capstan**: 16.43° snap compensated, zero **0.96° from true centre** |
+| 2026-08-15 | `homing.py` stamps limits around the centring stop, putting one 3.02° past the hard stop (Finding 30) |
+| 2026-08-15 | `config.py` 0.22 and `homing.py` 0.16 both replaced by the one measured 0.1715 |
 
 ---
 
@@ -1486,6 +1728,18 @@ spanner or a calibration.
   load. Until then every arcmin figure in this log is a claim about the *rotor*.
 - **J1 still has no valid breakaway number.** Its drive is off the motor; steps 7–12 of
   the sequence have never been run through a verified position reference.
+- **J1–J3's `servo.max_velocity` is inert** (Finding 28) — all three sit at 50 output
+  rev/s, which is 4000 at the rotor. Harmless while an HD-25 II cannot be back-driven
+  that fast, and untested as a claim. Correcting them to 0.625 restores §2's intent; the
+  question is whether anything else was calibrated against the current behaviour.
+- **The two cords of J4's capstan give unequally** — 6.96° against 1.12° under 1.2 Nm.
+  The re-tension that followed was to tighten rather than balance, and the asymmetry was
+  not re-measured. It biases where homing places zero, because the seek loads one cord
+  and the centring move loads the other.
+- **`hard_stop_to_center` depends on the torque that finds the stop**, on a compliant
+  drive. J4's cords let the motor travel 8.7° further than a hand at 1.2 Nm. No
+  hand-measured figure is valid for a joint that homes itself, and the dependence has
+  not been characterised across torque — one point is not a curve.
 - **`config.py`'s J2 limits look wrong.** `position_min/max = ±1.5` *motor* rev is
   **±6.75° of shoulder travel**, which is not a plausible mechanical limit. Either they
   are placeholders or they are already joint units and the comment saying "motor

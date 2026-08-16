@@ -94,15 +94,27 @@ class JointHomingConfig:
 # Adjust hard_stop_to_center and homing_velocity sign per joint.
 
 HOMING_PRESETS: dict[str, JointHomingConfig] = {
+    # J4 is the only preset here whose numbers came off the machine rather than
+    # off an estimate; see config.py's J4 entry and docs/motor-commissioning.md.
+    # Keep the two files in step -- they disagreed for this joint (0.16 against
+    # 0.22) until both were replaced by one measurement, 0.1715.
     "J4": JointHomingConfig(
         motor_id=4,
-        hard_stop_to_center=0.16,       # joint rev
+        hard_stop_to_center=0.1715,     # joint rev — MEASURED, both stops under
+                                        # power at 1.2 Nm; re-measure on re-tension
         label="J4 Wrist Yaw",
         homing_velocity=-0.1,           # joint rev/s
-        homing_max_torque=3.0,          # joint Nm (0.60 at the rotor thru 5:1)
-        stall_torque_threshold=2.0,     # joint Nm
-        position_min=-0.175,            # joint rev
-        position_max=0.175,
+        homing_max_torque=1.2,          # joint Nm (0.24 at the rotor thru 5:1)
+        stall_torque_threshold=0.8,     # joint Nm — 2.7x the measured breakaway
+        # The dataclass defaults for centring are bench values for a joint that
+        # can spin: 2.0 joint rev/s is 720 deg/s, which is no speed to approach
+        # a hard stop at on a 123 deg axis. These are what J4 was homed with.
+        centering_velocity_limit=0.2,   # joint rev/s
+        centering_accel_limit=0.5,      # joint rev/s²
+        centering_max_torque=0.8,       # joint Nm
+        centering_tolerance=0.01,       # joint rev (3.6°) — see the caveat below
+        position_min=-0.1715,           # joint rev
+        position_max=0.1715,
         gear_ratio=5.0,
     ),
     "J5": JointHomingConfig(
@@ -400,6 +412,22 @@ async def home_joint(
             # Stamp the configured travel into firmware. Each side is written
             # independently so an asymmetric joint stays asymmetric; NaN means
             # "no limit on this side".
+            #
+            # KNOWN DEFECT, measured on J4 2026-08-15. The window is centred on
+            # `center_residual` -- where CENTERING happened to stop -- so
+            # `centering_tolerance` becomes limit-placement error one for one.
+            # At 0.01 rev (3.6 deg) the stamped window came out 3.02 deg PAST
+            # the positive stop and 3.44 deg short of the negative one, which
+            # means the firmware would allow a command into the joint's own hard
+            # stop on one side while losing real travel on the other.
+            #
+            # The stop is the measured reference and the centre is derived from
+            # it, so the fix is to stamp from the stop rather than the centre:
+            # the seek already knows where it is, and a span is more trustworthy
+            # than a midpoint reached by a position loop with a tolerance on it.
+            # Not changed here because it alters the frame every homed joint
+            # reports in, which wants its own test pass rather than a ride-along
+            # on a commissioning session.
             for register, limit in (("position_min", config.position_min),
                                     ("position_max", config.position_max)):
                 # Shifted into the frame the rezero produced, so the firmware

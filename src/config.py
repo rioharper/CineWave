@@ -225,14 +225,30 @@ JOINT_DEFS = [
 #     python3 homing.py --id 5 --measure
 # A wrong value there drives the wrist into its stop and calls that center.
 #
-# J4 MOVED HERE 2026-08-15, having been an active joint. It is commissioned
+# J4 MOVED HERE 2026-08-15, having been an active joint. It was commissioned
 # through §4 step 6 — calibrated, magnet re-seated and verified, direction
-# correct — but its capstan is not fitted, so its controller still carries
+# correct — but its capstan was not fitted, so its controller carried
 # rotor_to_output_ratio 1.0 against the 0.2 this file declares. control.py's
 # gear-ratio preflight refuses to command ANY joint while one disagrees, which
 # is the intended behaviour and which made the whole arm uncommandable for the
-# sake of an axis that has no transmission on it. Move it back after §4 steps
-# 7-12, starting with the capstan.
+# sake of an axis that has no transmission on it.
+#
+# UPDATE 2026-08-15, later the same day: the capstan is fitted and tensioned and
+# §4 steps 7-11 are complete. Direction verified through the transmission,
+# breakaway 0.10-0.30 Nm at the joint, PID rescaled by N²=25 (kp 4 -> 100,
+# kd 0.05 -> 1.25), commanded moves tracking to 0.22-0.54 deg, travel measured
+# and homing verified to 0.96 deg of the true mechanical centre.
+#
+# IT STAYS HERE UNTIL §4 STEP 12. Everything above is in RAM. A power cycle
+# reverts rotor_to_output_ratio to the 1.0 in flash, and moving this entry up
+# before then re-arms exactly the preflight deadlock described above — with the
+# additional charm that it would appear to work until the next time the arm is
+# switched off. `conf write` is the gate, not the commissioning.
+#
+# Note when flashing: servopos must NOT go into flash (§9). Surveyed limits
+# living only in RAM is what proves a joint was zeroed on this power cycle;
+# flashing them makes that evidence permanent and therefore worthless. Set them
+# NaN before `conf write`.
 
 STAGED_JOINT_DEFS = [
     {
@@ -240,21 +256,38 @@ STAGED_JOINT_DEFS = [
         "motor_id": 4,
         "design_torque": 4.5,     # Nm at the joint (2.2 Nm static x 2.0)
         "gear_ratio": 5.0,        # capstan stage → asks 0.90 Nm of the rotor
-        "position_min": -0.26,    # joint rev (±93.6°)
-        "position_max": 0.26,
+        # MEASURED 2026-08-15 with the capstan fitted and tensioned, by seeking
+        # BOTH hard stops under power at the same 1.2 Nm and halving the span:
+        # 123.47 deg of travel, repeating to 0.4 deg across two runs. The old
+        # +/-0.26 (187 deg) was a placeholder and was never near the truth.
+        "position_min": -0.1715,  # joint rev (±61.7°)
+        "position_max": 0.1715,
         "velocity_limit": 0.8,    # joint rev/s
         "accel_limit": 1.6,       # joint rev/s²
         "slew_rate": 0.8,         # joint rev/s
-        # Required whenever needs_homing is True — re-measure after any
-        # capstan re-tension:  python3 homing.py --id 4 --measure
-        "hard_stop_to_center": 0.22,     # joint rev
+        # Required whenever needs_homing is True.
+        #
+        # RE-MEASURE AFTER ANY RE-TENSION, and note what that costs: tightening
+        # this capstan moved the powered travel 135.68 -> 123.47 deg, so this
+        # number moved 6.1 deg on a job that touched no stop and no encoder.
+        #
+        # Measure it the way HOMING finds the stop -- powered, at
+        # homing_max_torque -- not by hand. The cords are compliant and the
+        # motor pushes further into a stop than a hand does, by 6.96 deg on one
+        # side and 1.12 deg on the other before tensioning. A hand-measured
+        # figure describes a stop the seek will never stop at.
+        "hard_stop_to_center": 0.1715,   # joint rev — was 0.22, never measured
         "homing_velocity": -0.1,         # joint rev/s; sign = toward the stop
-        # 3.0 Nm at the joint, under the 4.5 Nm design torque and above the
-        # 2.2 Nm static hold. It asks 0.60 Nm of the rotor, well inside the
-        # motor's 1.7 Nm peak. RE-VALIDATE ON HARDWARE: too low and friction
-        # stops the seek before the joint reaches the stop.
-        "homing_max_torque": 3.0,        # joint Nm
-        "stall_torque_threshold": 2.0,   # joint Nm — must stay below the drive torque
+        # VALIDATED ON HARDWARE 2026-08-15, and both came down by more than 2x.
+        # Breakaway with the capstan on is 0.10-0.30 Nm at the joint, so the old
+        # 2.0 Nm threshold cleared friction by 6.7x when 2.7x is ample, and the
+        # old 3.0 Nm drive torque pressed a Dyneema cord four times harder than
+        # anything here needs. 1.2 Nm finds both stops repeatably.
+        #
+        # The floor is friction, not the design torque: a threshold under
+        # breakaway reads drive drag as a hard stop and homes to the wrong pose.
+        "homing_max_torque": 1.2,        # joint Nm — was 3.0
+        "stall_torque_threshold": 0.8,   # joint Nm — 2.7x the 0.30 Nm breakaway
         "needs_homing": True,
     },
     {

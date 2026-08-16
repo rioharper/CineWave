@@ -162,6 +162,24 @@ conf set servo.max_voltage 30      # flux brake at 27 V, fault at 30 V
 conf set servo.max_velocity 50     # bench value; KE goes as v^2
 ```
 
+**`max_velocity` is in the CONTROLLER's frame, so §4 step 8 changes what it means.**
+Set here, at the bare stage, 50 is 50 *rotor* rev/s.  The moment `rotor_to_output_ratio`
+lands it becomes 50 *output* rev/s — 4000 at the rotor through 80:1, which is no
+protection at all.  **J1, J2 and J3 are all still carrying it**, so this has been inert
+on them since the day each ratio was set (Finding 28).  Restate it with the ratio:
+
+| joint | N | `max_velocity` for 50 rotor rev/s |
+|---|---|---|
+| J1-J3 | 80 | **0.625** |
+| J4-J5 | 5 | **10** |
+| J6 | 1 | 50 |
+
+And it is a derate, not a clamp: torque falls linearly from `max_velocity` to zero at
+`max_velocity + servo.max_velocity_derate`, which ships at **2.0**.  Confirmed on J4 —
+at 4x over the limit with the stock derate the joint kept 92.5% of its torque and the
+fault register stayed clean.  Treat it as a soft backstop and keep the real speed limit
+in `config.py`.
+
 Before/after on the identical step sweep that had been tripping the supply:
 
 | | result |
@@ -2053,17 +2071,160 @@ capstan at step 7.
 6. `homing.py --id 4 --measure` to settle `hard_stop_to_center`, and re-measure it after
    **any** re-tension
 
+---
+
+### 2026-08-15, capstan fitted — §4 steps 7-11 complete, joint commandable
+
+The plan above survived contact, with two exceptions worth stating before the numbers:
+**step 3 is more dangerous than it reads** (the ratio change moves the position
+reference, so a window computed before it brackets nothing after — Finding 25), and
+**step 6 is in the wrong order** (homing centres under a position loop, so it cannot run
+until step 5 has given it gains that hold).  `--measure` is also not the tool the line
+implies: it runs no seek, it prompts on `input()`, and its number means nothing unless
+zero is already at the stop.
+
+Final state, all **in RAM** — §4 step 12 has not been run:
+
+```
+rotor_to_output_ratio 0.2      kp 100    kd 1.25    ki 1.0    ilimit 0.0
+max_velocity 10 (= 50 rotor rev/s)      max_current_A 35      max_voltage 30
+travel 123.47 deg    hard_stop_to_center 0.1715 joint rev    zero 0.96 deg from centre
+```
+
+#### Breakaway — the freest joint on the machine, and the gate flips accordingly
+
+| | J4, 5:1 capstan | J3, HD-17 | J2, HD-25 II |
+|---|---|---|---|
+| breakaway at the rotor | **0.020-0.060 Nm** | 0.022-0.056 | 0.26-0.32 |
+| breakaway at the joint | **0.10-0.30 Nm** | 1.76-4.48 | 21-26 |
+| absolute spread | **0.030-0.040 Nm** (limit 0.10) | 0.050 | 0.060 |
+| max/min | 2.20-3.00x | 2.55x | — |
+
+§5 predicted "expect this path on J4/J5 — 5:1 capstans will read freer still."  Half
+right, and the half that is wrong is the more interesting one: **at the rotor J4 reads
+almost exactly like J3.**  The 16x difference is entirely the reduction.  What §5 got
+right is which statistic applies — at 0.03 Nm these probes are measuring mj5208 cogging,
+not capstan preload, so absolute spread is the gate and the 2.2-3.0x ratio is the
+scale-free artifact rather than evidence of binding.
+
+#### Commanded moves — this is what step 11 buys
+
+After the N²=25 rescale, ±5° steps at a 0.8 Nm ceiling:
+
+```
++5 deg   err -0.54 deg     -5 deg   err +0.22 deg     return  err -0.27 deg
+peak |torque| 0.166-0.258 Nm
+```
+
+The residual is friction ÷ kp and nothing else: 0.15 / 100 = 0.0015 rev = 0.54°.  It is
+the §4b argument for integral action arriving on a joint where it can be read off in one
+line — and **`ilimit` is still 0, so the shipped `ki` is inert.**  That is the next
+thing this joint wants.
+
+#### Travel, and why a hand measurement was not good enough
+
+Three measurements of the same joint, and they do not agree:
+
+| method | travel | note |
+|---|---|---|
+| hand, before tensioning | 127.00° | reproduced to 0.6° a session later |
+| powered both stops, 1.2 Nm, before tensioning | **135.68°** | 8.7° more than the hand |
+| powered both stops, 1.2 Nm, after tensioning | **123.47°** | repeats to 0.4° |
+
+The joint did not change between the first two — the hand survey reproduced itself
+afterwards to 0.6°, which rules out capstan slip.  **The motor simply pushes further
+into a compliant stop than a hand does**, and it did so unequally: 6.96° on the positive
+side against 1.12° on the negative, a 6x asymmetry.  That is the signature of an
+antagonistic pair whose two cords are not equally tensioned, since each direction loads
+a different cord.
+
+Two consequences, and the first is the one that bites:
+
+- **`hard_stop_to_center` is a function of the torque used to find it.**  Measure it the
+  way homing will find the stop — powered, at `homing_max_torque` — or the number
+  describes a pose the seek will never stop at.
+- Tensioning the pair moved the powered travel 135.68 → 123.47°, i.e. **`hard_stop_to_center`
+  moved 6.1° on a job that touched no encoder and no stop.**  The instruction to
+  re-measure after any re-tension is not a formality.
+
+`config.py` said 0.22 and `homing.py` said 0.16.  Both are now 0.1715, measured.
+
+#### §9's lattice compensation, verified on a capstan at last
+
+§9 derived the rezero-snap correction from an 80:1 measurement and asked for it to be
+checked here, where one rotor turn is **72°** at the joint rather than 4.5°.  Two homing
+runs:
+
+| | snap at the stop | centring target | zero vs true centre |
+|---|---|---|---|
+| run 1 | +13.21° | 0.1764 → 0.2131 | — |
+| run 2, after tensioning | +16.43° | 0.1709 → 0.2165 | **0.96°** |
+
+Different lattice points both times, both compensated, and the second was verified
+against a powered seek of both stops afterwards.  **Zero landed 0.96° from the
+mechanical midpoint against a ±36° worst case.**  The mechanism §9 describes works.
+
+#### The limits homing stamps are not the limits it measured
+
+Verifying run 2 against a fresh both-stop seek turned up a defect in `homing.py` that
+the 80:1 joints would never have shown:
+
+| | stop found | servopos stamped | |
+|---|---|---|---|
+| positive | +0.1741 | +0.1825 | **3.02° past the stop** |
+| negative | −0.1688 | −0.1593 | 3.44° short of it |
+
+The window is stamped as `±hard_stop_to_center` about `center_residual` — *where
+centring happened to stop* — so `centering_tolerance` becomes limit-placement error one
+for one.  At 0.01 rev that is 3.6°, and on the positive side it means **the firmware
+would permit a command into the joint's own hard stop.**
+
+The stop is the measured reference and the centre is derived from it, so the limits
+should be stamped from the stop: `min = stop`, `max = stop + travel`.  Recorded in
+`homing.py` beside the code rather than fixed in a commissioning session, because it
+changes the frame every homed joint reports in.
+
+#### What `check` learned here, and it was not about J4
+
+Three defects in `tune.py` surfaced, none of which could appear on a joint with a
+harmonic drive's friction, and one of which drove J4 into its hard stop.  They are
+Findings 26 and 27; the short version is that **every probe in that file assumed the
+joint would stop itself**, which an HD-25 does and a 5:1 capstan does not.  Probes now
+brake to rest under a bounded damping torque, and the breakaway sites are aimed from the
+stage anchor rather than from wherever the previous probe drifted to.
+
+One caveat left open: the brake ceiling is each probe's own torque, which on a joint
+this free is barely above the friction it is fighting, so a repositioning hop still
+overshoots ~2.4x.  The authorisation the operator actually gave is `--probe-max`, and
+using that as the brake ceiling would arrest roughly 3x harder while still never
+exceeding what was allowed.
+
 #### Open on J4
 
-- `hard_stop_to_center`: `config.py` says 0.22 joint rev, `homing.py`'s preset table says
-  0.16.  Pre-existing disagreement, unresolved, neither measured.  Cannot be settled until
-  the capstan is fitted and tensioned — and it must be re-measured after **any**
-  re-tension, so do not spend effort on it before then.
-- Breakaway is expected to land in §5's cogging-dominated regime, where `max/min`
-  uniformity stops being diagnostic and absolute spread is the gate.  A 5:1 capstan should
-  read freer than J3's HD-17 (0.020-0.070 Nm at the rotor).
-- PID arrived at `kp 4.0 / kd 0.05 / ki 1.0 / ilimit 0.0`.  `ilimit 0` makes the `ki`
-  inert.  At N=5 the N² rescale is only **25x**, against 6400x on J1-J3.
+- ~~`hard_stop_to_center`: `config.py` says 0.22, `homing.py` says 0.16~~ **Closed** —
+  both replaced by **0.1715 joint rev**, measured by seeking both stops under power at
+  1.2 Nm.  Re-measure after **any** re-tension: tightening the pair moved it 6.1°.
+- ~~Breakaway is expected to land in §5's cogging-dominated regime~~ **Closed** —
+  it did, at 0.020-0.060 Nm at the rotor, and absolute spread is the gate as predicted.
+  The half that was wrong: at the ROTOR this reads like J3's HD-17 rather than freer.
+- **`ilimit` is still 0, so `ki` is still inert** — and this joint now has a measured
+  reason to fix that.  Commanded moves rest 0.22-0.54° from target, which is exactly
+  friction ÷ kp at the new gains.  Proportional action cannot remove it.
+- **§4 step 12 has not been run.**  Everything is RAM: ratio, gains, both ceilings,
+  limits.  A power cycle reverts `rotor_to_output_ratio` to 1.0, which re-arms the
+  preflight deadlock that moved J4 into `STAGED_JOINT_DEFS` in the first place.  Flash
+  before moving that entry back, and set `servopos` NaN before flashing (§9).
+- **The sweep has not been run, deliberately.**  J5 and J6 are not fitted, so the
+  inertia is a fraction of what this joint carries in service and any gains measured now
+  describe a bare capstan.  The N²=25 rescale is a starting point, not a tuning.
+- **The two capstan cords give unequally** — 6.96° against 1.12° under 1.2 Nm before
+  tensioning.  The re-tension was to tighten rather than to balance, and the asymmetry
+  was not re-measured afterwards.  It biases where homing places zero, since the seek
+  loads one cord and the centring move loads the other.
+- `check`'s brake ceiling is each probe's own torque, which on a joint this free is
+  barely above the friction it opposes; `--probe-max` is the operator's actual
+  authorisation and would arrest ~3x harder.  Until then J4/J5 need a generous
+  `--max-excursion` — 45° was not enough to finish three sites at 0.12 Nm.
 - ~~`tune.py caltable` has no amplitude gate~~ **Closed** — added, gating total RSS
   harmonic content at 2.5° mech.  Validated against every saved table: J2/J3 fresh runs
   pass at 0.47-1.23°, the misaligned J4 table fails at 11.71°.  It also fails J2's
