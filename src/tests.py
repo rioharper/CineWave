@@ -14,6 +14,7 @@ is covered by tests_sim.py, which runs it against the simulator in sim.py.
 
 import os
 import time
+from types import SimpleNamespace
 
 import calibration
 import config
@@ -28,6 +29,7 @@ from config import (
     GAMEPAD_DEADZONE,
     GAMEPAD_MAX_VELOCITY,
     GAMEPAD_BUMPER_VELOCITY_FRAC,
+    MANUAL_HOME_MOTOR_ID,
     MOTOR_PEAK_TORQUE,
     expected_rotor_to_output_ratio,
     joint_def,
@@ -39,7 +41,7 @@ from config import (
 from motion import clamp, slew_toward
 from gamepad import get_gamepad_velocity, normalize_stick, JOINT_AXIS
 from keyframes import EaseType, Keyframe, KeyframeStore, ease, record_keyframe_from_state
-from models import GamepadState, SharedState, JointState
+from models import GamepadState, InputMode, JointState, SharedState
 
 # Cover all six axes, not just the four the hardware currently commands: the
 # staged wrist joints are what `main.py --sim` brings up, and their definitions
@@ -167,6 +169,210 @@ def test_slew_limiter():
     assert clamp(5.0, 0.0, 1.0) == 1.0
     assert clamp(-5.0, 0.0, 1.0) == 0.0
     assert clamp(0.5, 0.0, 1.0) == 0.5
+
+
+def _gui_rig():
+    """A built GUI with the demo loaded, or None if there is no display.
+
+    Returns (gui, state) with every joint registered in SharedState — the
+    control loop normally does that, and without it set_target() is a silent
+    no-op and the test would pass on nothing.
+    """
+    try:
+        import tkinter
+        tkinter.Tk().destroy()          # cheapest possible "can we open :0"
+    except Exception as exc:
+        print(f"  skip  no display ({type(exc).__name__}) — GUI check not run")
+        return None, None
+
+    from gui import CineWaveGUI
+
+    # homed=True is "the control loop has this joint and is commanding it",
+    # i.e. past phase 2. A default JointState is the startup state instead, in
+    # which the panel deliberately refuses input — see the test below.
+    state = SharedState()
+    for jdef in JOINT_DEFS:
+        state.joints[jdef["motor_id"]] = JointState(homed=True, enabled=True)
+
+    gui = CineWaveGUI(state, demo_move=True, autoplay=False)
+    gui.root.update_idletasks()
+    gui.root.update()                   # realize geometry: _seek needs a width
+    return gui, state
+
+
+def test_slider_drag_takes_the_joint_back_from_playback():
+    """An operator drags a joint's handle during the looping demo.
+
+    Regression for the 2026-08-16 report of J3 tracking velocity but refusing
+    to be centred. Everything about that path had coverage except the thing it
+    is for: tests_sim.py drives playback and drives slider mode, and never once
+    reaches for a slider WHILE the timeline is playing — which is the only
+    moment the defect exists.
+
+    `--demo` arms Loop, so playback never ends on its own; control.py takes the
+    playback branch ahead of the slider every cycle, and `_poll_state` snapped
+    the handle back at 25 Hz. The drag was dropped in silence.
+    """
+    gui, state = _gui_rig()
+    if gui is None:
+        return
+    try:
+        motor_id = MANUAL_HOME_MOTOR_ID
+        slider = gui.sliders[motor_id]
+        assert slider.winfo_width() > 20, (
+            f"slider never realized ({slider.winfo_width()} px) — a drag on it "
+            f"would clamp to position_min and assert nothing")
+
+        # The reported configuration: demo on the timeline, Loop armed, and the
+        # operator has pressed Play.
+        assert state.keyframes.count() >= 2, "demo did not load"
+        assert state.keyframes.looping, "--demo is supposed to arm Loop"
+        state.keyframes.start_playback(from_time=0.0)
+        assert state.keyframes.is_playing()
+
+        # Somewhere the demo is not: J3 opens and closes its move at rest, so
+        # a third of the way to the near limit cannot be confused with it.
+        wanted = position_range(joint_def(motor_id))[0] / 3.0
+        assert abs(wanted) > 1e-3, "J3's travel is too small to drag within"
+
+        # The real pointer path — press, move, release — not _on_slider direct.
+        # `_seek` is what fires the command, and press already seeks, so a
+        # click on the track counts as a grab exactly like a drag does.
+        slider._on_press(SimpleNamespace(x=slider._value_to_x(wanted)))
+        slider._on_motion(SimpleNamespace(x=slider._value_to_x(wanted)))
+        slider._on_release(SimpleNamespace(x=slider._value_to_x(wanted)))
+
+        assert not state.keyframes.is_playing(), (
+            "a drag on a joint handle did not stop playback — the operator's "
+            "target is about to be overwritten on the next control cycle")
+        # A pixel is worth ~0.0003 rev on this joint, so the round trip through
+        # _value_to_x/_x_to_value is exact to well inside a thousandth.
+        assert abs(state.get_target(motor_id) - wanted) < 2e-3, (
+            f"target {state.get_target(motor_id):+.5f} is not where the drag "
+            f"put it ({wanted:+.5f})")
+
+        # ...and it must STAY there. This is the half that reproduced as
+        # "refuses to move": the poll loop used to snap the handle and the
+        # target back to the playback curve 25 times a second.
+        held = state.get_target(motor_id)
+        for _ in range(5):
+            gui._poll_state()
+            gui.root.update()
+        assert state.get_target(motor_id) == held, (
+            f"target drifted to {state.get_target(motor_id):+.5f} after the "
+            f"drag — something is still writing it")
+        assert abs(slider.get() - held) < 1e-6, (
+            f"handle sprang back to {slider.get():+.5f} from {held:+.5f}")
+
+        # Zero All is the other way to centre the arm, and had the same defect.
+        state.keyframes.start_playback(from_time=0.0)
+        gui._zero_all()
+        assert not state.keyframes.is_playing(), "Zero All did not stop playback"
+        assert state.get_target(motor_id) == 0.0
+
+        # The gamepad guard is deliberate and must survive: there the handle is
+        # a readout of the stick, so moving it is not an instruction and must
+        # not stop anything.
+        state.set_mode(InputMode.GAMEPAD)
+        state.keyframes.start_playback(from_time=0.0)
+        slider._on_press(SimpleNamespace(x=slider._value_to_x(wanted)))
+        assert state.keyframes.is_playing(), (
+            "a slider drag in GAMEPAD mode stopped playback — the handle is "
+            "mirroring the stick there, not taking input")
+        assert state.get_target(motor_id) == 0.0, "gamepad-mode drag wrote a target"
+    finally:
+        gui.root.destroy()
+
+
+def test_slider_refuses_a_joint_the_loop_is_not_commanding():
+    """Before homing finishes, a drag must not look like it landed.
+
+    Regression for the 2026-08-16 report of J3 reading 0 torque with a target
+    that moved and a joint that did not. Read off the arm afterwards: J3's
+    position was bit-identical either side of the whole run and its servopos
+    was untouched, J1 and J2 were never rezeroed — so startup never got past
+    phase 0, and the arm was sitting in the placement handshake waiting for
+    Confirm J3 the entire time.
+
+    Everything the operator could see agreed with "broken". `tgt` moved,
+    because the slider wrote SharedState regardless of phase. `trq` was flat at
+    zero, which is phase 0 deliberately leaving the joint free. And the card
+    said "idle", because the state line keyed off `needs_homing` — which the
+    manual-home joint does not set, being the one joint that is placed rather
+    than sought.
+    """
+    gui, state = _gui_rig()
+    if gui is None:
+        return
+    try:
+        motor_id = MANUAL_HOME_MOTOR_ID
+        slider = gui.sliders[motor_id]
+        wanted = position_range(joint_def(motor_id))[0] / 3.0
+
+        # Back to the startup state: registered, not yet commanded.
+        state.update_joint(motor_id, homed=False, enabled=False)
+        state.set_target(motor_id, 0.0)
+        slider.set(0.0)
+
+        slider._on_press(SimpleNamespace(x=slider._value_to_x(wanted)))
+        assert state.get_target(motor_id) == 0.0, (
+            f"the panel accepted a target of {state.get_target(motor_id):+.5f} "
+            f"for a joint the control loop is skipping — `tgt` now reads like a "
+            f"command that landed")
+        assert abs(slider.get()) < 1e-6, (
+            f"handle stayed at {slider.get():+.5f} instead of snapping back, so "
+            f"the refusal is invisible")
+
+        # ...and the card has to say which of the two it is.
+        gui._poll_state()
+        gui.root.update()
+        assert gui.joint_states[motor_id].cget("text") == "place by hand", (
+            f"J{motor_id} reads "
+            f"{gui.joint_states[motor_id].cget('text')!r} during the placement "
+            f"window — indistinguishable from a joint that is merely not moving")
+
+        # A joint that seeks a stop keeps saying so; only the wording differs.
+        seeker = next(j["motor_id"] for j in JOINT_DEFS
+                      if j.get("needs_homing") and j["motor_id"] in gui.sliders)
+        state.update_joint(seeker, homed=False, enabled=False)
+        gui._poll_state()
+        gui.root.update()
+        assert gui.joint_states[seeker].cget("text") == "unhomed"
+
+        # Play is reachable from the moment the panel opens. Starting a
+        # timeline before phase 3 exists animates the playhead, moves nothing,
+        # and locks every slider behind _poll_state's is_playing sync while it
+        # does — the same "nothing works and nothing says why" the operator
+        # already hit once today.
+        assert not state.is_homing_complete()
+        gui._toggle_playback()
+        assert not state.keyframes.is_playing(), (
+            "Play started a timeline before the control loop owned any joint")
+        assert f"Confirm J{MANUAL_HOME_MOTOR_ID}" in state.get_status(), (
+            f"the refusal did not name what it is waiting on: "
+            f"{state.get_status()!r}")
+
+        # Confirmed but still homing is a different wait, and says so.
+        state.confirm_manual_home()
+        gui._toggle_playback()
+        assert not state.keyframes.is_playing()
+        assert "homing" in state.get_status(), state.get_status()
+
+        # Once the arm is up it plays.
+        with state._lock:
+            state.homing_complete = True
+        gui._toggle_playback()
+        assert state.keyframes.is_playing(), "Play refused a fully homed arm"
+        state.keyframes.stop_playback()
+
+        # And once the loop owns it, the slider works again.
+        state.update_joint(motor_id, homed=True, enabled=True)
+        slider._on_press(SimpleNamespace(x=slider._value_to_x(wanted)))
+        assert abs(state.get_target(motor_id) - wanted) < 2e-3, (
+            f"a homed joint stopped accepting drags: target reads "
+            f"{state.get_target(motor_id):+.5f}, wanted {wanted:+.5f}")
+    finally:
+        gui.root.destroy()
 
 
 def test_joint_config():

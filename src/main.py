@@ -89,6 +89,39 @@ def main():
             print("  --no-demo for an empty timeline.")
         print("=" * 64)
 
+    else:
+        # THE HARDWARE PATH PRINTED NOTHING AT ALL until 2026-08-16, so the
+        # console's last word before the arm parked on its startup handshake
+        # belonged to demo.py — which said "press Play when the arm is Ready"
+        # and named a button that cannot work until the handshake is answered.
+        # Six launches in a row were closed at that gate, each leaving only
+        # "Shutdown requested before homing". The simulator has had a banner
+        # explaining itself since it was written; the mode that actually moves
+        # a robot had none.
+        from config import MANUAL_HOME_MOTOR_ID
+        print("=" * 64)
+        print("  HARDWARE — six axes on the CAN bus. THE ARM WILL MOVE.")
+        print(f"  Startup pauses at a handshake: J{MANUAL_HOME_MOTOR_ID} has no "
+              f"hard stop, so its zero")
+        print(f"  comes from you. Follow the prompt, then click "
+              f"«Confirm J{MANUAL_HOME_MOTOR_ID}» in the panel header.")
+        print("  Nothing homes, and every slider stays locked, until you do.")
+        if demo_move:
+            print("  --demo: move loaded, Loop armed. Press Play AFTER homing "
+                  "finishes.")
+            # J1, J2 and J3 have no survey, so control.py takes zero wherever
+            # each one powers up and their ±20° windows are centred on THAT.
+            # The demo now swings 17° each way from it — twice what it did
+            # before 2026-08-16 — so a joint parked at the end of its swing
+            # sends the move 34° into structure that nothing on the machine
+            # will report. The check is one glance and it is worth printing.
+            print("  Before you do: J1, J2 and J3 must be parked near the "
+                  "MIDDLE of their")
+            print("  swing. Their limits are measured from wherever they "
+                  "power up, and the")
+            print("  demo runs 17° either side of it.")
+        print("=" * 64)
+
     # Imported here rather than at module scope: control.py and homing.py bind
     # the name `moteus` at import time, so the simulator has to be in
     # sys.modules before this line, not after it.

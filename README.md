@@ -167,7 +167,7 @@ fail.
 | **Drive** | Sliders for absolute position, or an Xbox Elite controller where stick deflection is velocity and position integrates over time. Switch modes mid-move; both displays stay live. Each slider marks the measured position alongside the commanded one, so slew limiting and stalls are visible as a gap. |
 | **Record** | Capture the current pose as a keyframe, from the GUI or the pad's Y button. |
 | **Edit** | Drag keyframes along a timeline that plots each joint's interpolated path, so easing is read off the curve shape. Retime numerically, set per-keyframe easing from seven curves, nudge individual joint positions. Scroll to pan, ctrl-scroll to zoom. |
-| **Play** | Wall-clock playback with interpolation and easing, optionally looping. |
+| **Play** | Wall-clock playback with interpolation and easing, optionally looping. Reaching for a joint takes it back: a slider drag, Zero All, or the pad's X stops playback and hands the arm to the operator, because a looping move otherwise owns every joint until somebody finds the transport. |
 | **Save** | Timelines round-trip to JSON. |
 | **Not fall over** | E-Stop, fault recovery, per-joint slew limiting, and a firmware watchdog. See [Safety behaviour](#safety-behaviour). |
 
@@ -212,7 +212,7 @@ IK is the next real piece of work in a CineWave v2.
 | `tune.py` | Per-joint commissioning: encoder, calibration table, direction and breakaway gates, gear ratio, PID sweep. Standalone CLI. On a joint with limited travel, cap every stage with `--max-excursion DEG` and rehearse with `--sim` first. |
 | `stream.py` | Standalone camera pipeline. Not part of the arm control stack. |
 | `sim.py` | Fake `moteus` module — simulated joints, so the whole stack runs with no CAN bus. |
-| `demo.py` | The fifteen-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. `--demo` loads it on the real arm. |
+| `demo.py` | The ten-second canned move `--sim` loads onto the timeline, so the panel demonstrates itself. `--demo` loads it on the real arm. |
 | `tests.py` | Self-check for the hardware-free logic. |
 | `tests_sim.py` | Integration self-check: the real control loop against `sim.py`. |
 
@@ -258,11 +258,11 @@ its RAM commissioning flashed, J5 needed a decision about what it homes against
 homing keys are deleted outright), and J6 needed a travel number describing
 something real (it rolls indefinitely, so neither candidate was a stop).
 
-`--sim` also loads the fifteen-second move in `demo.py` onto the timeline and
+`--sim` also loads the ten-second move in `demo.py` onto the timeline and
 plays it on Loop as soon as the arm reports Ready, so the panel demonstrates
-itself instead of opening on an empty inset: eight keyframes across all six
-tracks, one of every easing curve so their shapes can be compared side by side,
-and the playhead sweeping a move the simulated joints are actually tracking. The
+itself instead of opening on an empty inset: twelve keyframes across all six
+tracks, every easing curve so their shapes can be compared side by side, and
+the playhead sweeping a move the simulated joints are actually tracking. The
 move is derived from `JOINT_DEFS` at load time — comment a joint in or out and
 the demo follows — and sized against each joint's travel, velocity limit and
 accel limit, so nothing in it commands a pose or a speed the arm would refuse.

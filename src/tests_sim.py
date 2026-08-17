@@ -17,6 +17,7 @@ Takes ~2.5 min, most of it homing, playback and joints travelling in real time.
 
 import asyncio
 import contextlib
+import math
 import sys
 import threading
 import time
@@ -281,6 +282,66 @@ def test_manual_home_joint_is_free_while_being_placed():
         assert abs(rig.joint(motor_id).actual_rev) < 0.01, (
             f"zero was not taken at the placed pose: it reads "
             f"{rig.joint(motor_id).actual_rev:+.5f}")
+
+
+def test_phase_0_clears_a_stale_firmware_window_before_rezeroing():
+    """The manual-home joint must not inherit servopos from a retired survey.
+
+    Phase 2 clears `servopos` on every unsurveyed joint before it rezeros, and
+    says why: "a rezero at an arbitrary pose cannot lock the joint out of its
+    own travel". The manual-home joint never reached that code — phase 0 put it
+    in `controllers` first, so phase 2's loop skipped it — and phase 0 rezeroed
+    without clearing anything. One joint on the arm, and the only one whose zero
+    is a hand placement rather than a stop or a mark.
+
+    Read off the hardware 2026-08-16, hours after J3's survey was retired:
+
+        motor 3   servopos [-0.083364, +0.165059]
+        motor 2   servopos [nan, nan]
+
+    which is `controller_limits()` for the retired survey to the last digit.
+    travel.py writes servopos in RAM at every zero, RAM outlives everything
+    short of a power cycle, and taking the calibration FILE out of service does
+    not reach the controller. `_verify_travel_zero` cannot catch it either: it
+    skips any joint with no calibration entry, which is exactly what retiring
+    the survey made this one.
+    """
+    motor_id = MANUAL_HOME_MOTOR_ID
+    retired = (-0.0833636474609375, 0.1650592041015625)
+
+    def stamp(low, high):
+        """What travel.py left in the controller's RAM, as `conf set` would."""
+        rig = Rig()                       # resets sim.joints; must precede this
+        sim.joint(motor_id).conf["servopos.position_min"] = repr(low)
+        sim.joint(motor_id).conf["servopos.position_max"] = repr(high)
+        return rig
+
+    # ── The real thing off the machine ──
+    with stamp(*retired) as rig:
+        rig.bring_up()
+        for bound in ("min", "max"):
+            raw = sim.joint(motor_id).conf_get(f"servopos.position_{bound}")
+            assert math.isnan(float(raw)), (
+                f"J{motor_id} came up still carrying servopos.position_{bound} "
+                f"= {raw} from a survey that is no longer in service — the "
+                f"window is measured from a mark the rezero has just replaced")
+
+    # ── And a window placed where it would actually trap the joint ──
+    # The retired numbers happen to bracket the post-rezero zero, so clearing
+    # them is hygiene rather than rescue. This is the same defect with the
+    # window somewhere less lucky, which is what a stale zero looks like when
+    # the operator places the elbow anywhere but where the survey was taken.
+    low, high = position_range(joint_def(motor_id))
+    with stamp(high * 0.4, high * 0.6) as rig:
+        rig.bring_up()
+        rig.settle(motor_id, at(motor_id, 0.9))
+        rig.settle(motor_id, at(motor_id, -0.9))
+        reached = rig.joint(motor_id).actual_rev
+        assert reached < high * 0.4, (
+            f"J{motor_id} stopped at {reached:+.5f} rev, inside a firmware "
+            f"window it should no longer be carrying — this is the shape of "
+            f"'the target changes, the velocity changes, and the joint stays "
+            f"put'")
 
 
 def test_slider_tracking_and_slew_limit():
@@ -561,8 +622,24 @@ def test_travel_survey_finds_the_end_of_travel():
     assert entry.measured_min < low < high < entry.measured_max, entry
     # The whole point of the exercise: the real travel is nothing like the
     # placeholder config.py carries for this joint.
+    #
+    # THE MULTIPLE CAME DOWN 4x → 2.5x ON 2026-08-16, when J1's declared travel
+    # was widened ±10° → ±20° on operator confirmation. Unlike the fixture in
+    # test_surveyed_travel_binds_every_input_path, the surveyed span here is not
+    # ours to raise: it is whatever the simulated joint actually stops at, i.e.
+    # 2 * sim.SIM_TRAVEL / gear_ratio = 0.29 rev less the margin. Against a
+    # declared 0.111 that is 2.6x, so 4x had become unreachable by any edit
+    # short of moving the simulator's structure.
+    #
+    # 2.5x still says what this assertion is for — a surveyed 104° against a
+    # declared 40° is not a joint whose placeholder happened to be right. But
+    # the gap is closing as the declared numbers get better, which is the good
+    # direction for the machine and the bad direction for this guard: once J1
+    # declares more than ±26° the check stops being able to distinguish
+    # anything, and the honest move then is to delete it rather than shave it
+    # again.
     declared = config.declared_position_range(joint_def(1))
-    assert entry.span() > 4 * (declared[1] - declared[0]), (
+    assert entry.span() > 2.5 * (declared[1] - declared[0]), (
         f"surveyed {entry.span():.4f} rev vs declared "
         f"{declared[1] - declared[0]:.4f} — the fixture is not exercising "
         f"anything")
@@ -727,17 +804,29 @@ def test_surveyed_travel_binds_every_input_path():
     position_range(): the joint has to be able to reach past the old declared
     limit, and has to stop at the new one.
 
-    GROWN 2026-08-16, and the assertion below is why.  J1's declared travel went
-    ±4.5° → ±10° when an operator confirmed the real swing, and the old fixture
-    (+0.075) quietly stopped being 3x it — at which point this test would still
-    have passed while barely exercising the override it exists to prove.  The
-    guard caught that, so the fixture moved rather than the guard.  Keep it
-    under sim.SIM_TRAVEL / gear_ratio = 0.15, which is the assertion after it.
+    GROWN TWICE ON 2026-08-16, and the assertion below is why both times.  J1's
+    declared travel went ±4.5° → ±10° → ±20° as an operator confirmed more of
+    the real swing, and each step quietly shrank the ratio the old fixture had
+    against it — at which point this test would still have passed while barely
+    exercising the override it exists to prove.  The guard caught both, so the
+    fixture moved rather than the guard.
+
+    THE MULTIPLE CAME DOWN 3x → 2.5x ON THE SECOND STEP, which is the guard
+    giving ground for the first time and is worth being explicit about.  The
+    fixture is squeezed between the declared travel below it and the assertion
+    after it (sim.SIM_TRAVEL / gear_ratio = 0.15, the simulator's own structural
+    bound — past that the joint stops for a reason that is not the limit under
+    test).  At ±20° declared there is only 2.7x of room in that gap, so 3x had
+    become unsatisfiable rather than merely unmet.  2.5x still proves what the
+    guard is for: the joint has to reach well past the declared limit and stop
+    at the surveyed one.  IF J1 IS EVER DECLARED WIDER THAN ±0.06 rev, this
+    fixture has run out of room and the honest fix is to move the test to a
+    joint with a smaller declared travel, not to keep shaving the multiple.
     """
-    entry = _surveyed_travel(1, measured_min=-0.110, measured_max=0.125)
-    low, high = entry.limits()                      # -0.105 .. +0.120
+    entry = _surveyed_travel(1, measured_min=-0.135, measured_max=0.150)
+    low, high = entry.limits()                      # -0.130 .. +0.145
     declared_low, declared_high = config.declared_position_range(joint_def(1))
-    assert high > 3 * declared_high, (
+    assert high > 2.5 * declared_high, (
         f"fixture is not exercising the override: surveyed {high:+.5f} vs "
         f"declared {declared_high:+.5f}")
     # Inside the simulated machine, so what stops the joint is the limit under

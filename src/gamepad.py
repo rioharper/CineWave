@@ -193,6 +193,12 @@ def gamepad_loop(state: SharedState):
                     else:
                         state.trigger_estop()
                 elif code == GamepadButtons.X:
+                    # Stop first, or this is a no-op: control.py takes the
+                    # playback branch ahead of everything else, so a target
+                    # zeroed here is overwritten on the next 20 ms cycle. The
+                    # GUI's "Zero All" had the identical defect — see
+                    # gui.py _on_slider for the report it came from.
+                    state.keyframes.stop_playback()
                     for jdef in JOINT_DEFS:
                         state.set_target(jdef["motor_id"], 0.0)
                 elif code == GamepadButtons.Y:

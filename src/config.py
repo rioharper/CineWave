@@ -154,11 +154,41 @@ JOINT_DEFS = [
         # a ceiling for breaking away, not a setting to lean on. travel.py's
         # --max-torque is the knob for keeping a jog session cool, and it now
         # defaults to this number rather than to 60.
+        # OBSERVED 2026-08-16, AND UNEXPLAINED: this joint lags badly through
+        # demo playback and its reported torque reaches only ~25 Nm, FROM COLD.
+        # That is the thing to chase before trusting any number above it.
+        #
+        #   * it is not the command. control.py sends maximum_torque =
+        #     joint_torque_limit() = min(100, 1.7*80) = 100 Nm every cycle, and
+        #     travel.py's --max-torque defaults to the same. No software path
+        #     on this machine produces 25 Nm for this joint.
+        #   * it is not the thermal derate. That starts at 50 C and this was
+        #     seen cold. (§ "The derate makes it a feedback loop".)
+        #   * 25 Nm is what a 11 A cap delivers (11 * Kt * 80). Nobody would
+        #     set 11 A, but `conf write` is easy to skip and a power cycle
+        #     silently reverts RAM-only config — so READ IT BACK rather than
+        #     trusting the 45 A this file's comments claim is flashed.
+        #   * or the position loop is simply not asking for more: torque is
+        #     kp * error, so a low `servo.pid_position.kp` gives a joint that
+        #     lags with its torque plateauing WELL BELOW the ceiling instead of
+        #     pinned against it. That matches the report better than a clip.
+        #
+        # WHY IT MATTERS AT 25 Nm SPECIFICALLY: the drag fit below puts this
+        # joint at 38 Nm just to turn at the 9.1 deg/s the demo now asks. A
+        # 25 Nm ceiling is beneath its own breakaway band (24-32 Nm), so the
+        # joint cannot move properly at any useful speed and the lag is the
+        # expected consequence, not a controls-tuning problem.
+        #
+        # demo.py has been reordered to stop standing on this (J1 now gets the
+        # gentlest of the three sweep shapes, 13.2 -> 9.1 deg/s). THAT IS
+        # MITIGATION, NOT A FIX.
         "design_torque": 100.0,   # Nm at the joint — needs max_current_A >= 45
         "gear_ratio": 80.0,       # HD-25 II → asks 1.250 Nm of the rotor
-        # WIDENED 2026-08-16, ±4.5° → ±10°, on the OPERATOR'S CONFIRMATION that
-        # J1 has 20° of usable swing. Read the provenance carefully, because
-        # Finding 36 is about exactly this distinction:
+        # WIDENED 2026-08-16, ±4.5° → ±10° → ±20°, both steps on the OPERATOR'S
+        # CONFIRMATION of how far the joint actually goes — the second one
+        # being "another 10 degrees on either side", i.e. 40° of usable swing.
+        # Read the provenance carefully, because Finding 36 is about exactly
+        # this distinction:
         #
         #   placeholder  the ±4.5° this replaced — a unit conversion of a number
         #                nobody ever checked against the machine
@@ -177,9 +207,15 @@ JOINT_DEFS = [
         # AND IT IS MEASURED FROM WHEREVER J1 POWERS UP. There is no survey, so
         # control.py phase 2 rezeros in place and this window is centred on that
         # pose, not on the joint's mechanical centre. Park J1 near the middle of
-        # its swing before launching, or ±10° points 20° off to one side.
-        "position_min": -0.02778,  # joint rev (±10°) — operator-confirmed
-        "position_max": 0.02778,
+        # its swing before launching, or ±20° points 40° off to one side.
+        #
+        # THAT WARNING GOT TWICE AS EXPENSIVE WITH THIS EDIT and it is the one
+        # real cost of the widening. At ±10° a badly-parked J1 could be 20° out;
+        # at ±20° it can be 40°, and with no hard stop and no over-travel
+        # telemetry the machine will not tell you either way. The pre-launch
+        # check is unchanged and now matters twice as much: park it mid-swing.
+        "position_min": -0.05556,  # joint rev (±20°) — operator-confirmed
+        "position_max": 0.05556,
         # 2026-08-15: 0.25 -> 0.025 -> 0.1 -> 0.025, and the last move is the
         # only one made from a measurement rather than a feel.
         #
@@ -193,14 +229,62 @@ JOINT_DEFS = [
         #
         # The 30 Nm intercept is ordinary — J2's breakaway is 21-26 Nm and J1's
         # own direct probes were 24-32. The SLOPE is the anomaly, and at
-        # 0.1 rev/s (36 deg/s) it puts drag at 62.8 Nm, ABOVE this joint's 60 Nm
-        # design torque. The joint was running with no torque margin at all,
-        # which is what made the survey hitchy and hot.
+        # 0.1 rev/s (36 deg/s) it puts drag at 62.8 Nm, ABOVE the 60 Nm design
+        # torque THIS JOINT CARRIED AT THE TIME. It was running with no torque
+        # margin at all, which is what made the survey hitchy and hot.
         #
-        # 0.025 rev/s puts drag at 38 Nm, leaving a real margin. It is a
-        # workaround: the drag itself points at grease (viscous loss rises with
-        # speed; preload does not), and if that is fixed this can go back up.
-        "velocity_limit": 0.025,  # joint rev/s = 9°/s
+        # RAISED 2026-08-16, 0.025 -> 0.05834 (9 -> 21 deg/s), to open the demo
+        # up. WHAT CHANGED IS THE CEILING, NOT THE DRAG: 0.025 was chosen
+        # against a 60 Nm design_torque, and that is 100 Nm now, so the same
+        # fit reads
+        #
+        #      9 deg/s -> 38 Nm drag,  62 Nm left      (what 0.025 bought)
+        #     21 deg/s -> 49 Nm drag,  51 Nm left      (what this buys)
+        #     36 deg/s -> 63 Nm drag,  37 Nm left      (still not sanctioned)
+        #
+        # so this speed keeps more absolute margin than the old one had at the
+        # old ceiling. The current cap carries it: 45 A delivers 102 Nm.
+        #
+        # WHY 21 AND NOT MORE. This is not a torque budget, it is the answer to
+        # "what does demo.py need". demo.py sizes its excursion as
+        # velocity_limit * _PEAK_VELOCITY_FRAC / (the shape's steepest instant),
+        # and 0.05834 was exactly what put that at 40 deg — the swing the
+        # operator asked the demo for. Above this the demo gains nothing and
+        # the joint only runs hotter.
+        #
+        # THE DEMO NO LONGER NEEDS ANYTHING LIKE ALL OF IT, as of the same
+        # day's widening of position_min/max above and the reordering of
+        # demo.py's sweep shapes after this joint was reported lagging. The
+        # 40 deg this bought was a ceiling on a joint whose declared travel then
+        # held it at 8.5 deg; at ±20 deg the travel term gives 17 deg and this
+        # one allows 33.3, so the demo asks 9.1 deg/s of a 21 deg/s limit — 43%.
+        #
+        # LEFT AS IT IS ANYWAY, but read the reason narrowly. It is NOT that
+        # the headroom is useful: this joint has been observed unable to make
+        # the torque its own drag wants at speed (see the note below), so
+        # spending the headroom is the last thing demo.py should do. It stays
+        # because 21 deg/s is defensible on its own terms for a JOG, because
+        # travel.py inherits it and re-lowering it re-opens the survey caveat
+        # below, and because a limit the demo does not reach costs nothing.
+        #
+        # WHAT WOULD CHANGE THIS: if the 25 Nm ceiling turns out to be real and
+        # unfixable, this should come back down to match — a velocity_limit the
+        # joint cannot drive against is exactly the "limit that reads correct
+        # and is not connected to what it names" this file keeps finding.
+        #
+        # THE DRAG IS STILL UNEXPLAINED and this does not fix it. It points at
+        # grease (viscous loss rises with speed; preload does not). Fix that and
+        # this moves on evidence rather than on borrowed headroom.
+        #
+        # IT RETUNES travel.py TOO, which is not visible from here. A survey
+        # session given no --velocity defaults to THIS number, so the next
+        # `travel.py --id 1 survey` jogs at 21 deg/s rather than 9, and its
+        # target-lead clamp (LEAD_SECONDS * this) widens 13.5 -> 31.5 deg. That
+        # clamp exists so a mark cannot be taken while the target is sprinting
+        # ahead of the joint, and travel.py's own comment records the last time
+        # somebody fixed a jog problem by raising this number. SURVEY WITH
+        # `--velocity 0.025`.
+        "velocity_limit": 0.05834,  # joint rev/s = 21°/s — sized by demo.py
         "accel_limit": 0.5,       # joint rev/s²
         # Half the velocity limit. A slew_rate above velocity_limit lets the
         # commanded target outrun the joint it is commanding, which J2
@@ -256,9 +340,64 @@ JOINT_DEFS = [
         # was last time" is worth nothing), re-run `travel.py --id 2 survey` to
         # record it, move cal/joint-travel.json.disabled back, and paste the
         # block it prints over these two numbers.
-        "position_min": -0.02778,   # joint rev (±10°) — about the launch pose
-        "position_max": 0.02778,
-        "velocity_limit": 0.025,  # joint rev/s — slower, gravity-loaded joint
+        # WIDENED 2026-08-16, ±10° → ±20°, on the same operator confirmation
+        # that took J1 the same distance the same day: "another 10 degrees on
+        # either side". Same provenance rung as J1's — a person at the arm
+        # saying how far it goes, above a placeholder and below a survey — and
+        # the same caveat, that with the survey out of service below this window
+        # is centred on WHEREVER J2 POWERS UP. Park it mid-swing before
+        # launching; at ±20° a bad parking is worth 40° rather than 20°.
+        "position_min": -0.05556,   # joint rev (±20°) — about the launch pose
+        "position_max": 0.05556,
+        # RAISED 2026-08-16, 0.025 -> 0.04445 (9 -> 16 deg/s), alongside J1 and
+        # for the same reason: demo.py sizes its excursion against this number
+        # and 0.04445 is what put J2's demo swing at 40 deg.
+        #
+        # J2 needs less speed than J1 for the same swing, which is a property of
+        # the SHAPE rather than of the joint: a shape that reverses fewer times
+        # covers the same peak-to-peak span in fewer, longer moves, and it is
+        # the fastest single move that sizes everything.
+        #
+        # THIS JOINT IS NO LONGER THE ONE GETTING THE GENTLEST SHAPE. It was,
+        # on the reasoning that it has the least velocity headroom of the three
+        # — and that turned out to be measuring the wrong thing when J1 was
+        # reported lagging with only ~25 Nm of torque. What decides whether a
+        # joint holds a speed is TORQUE against that drive's drag, not a number
+        # in this file, so demo.py now orders its sweep shapes by torque margin
+        # and J1 takes the cheapest. J2 takes the middle one, 11.1 deg/s.
+        #
+        # WATCH THIS JOINT FOR THE SAME SYMPTOM. It is the same HD-25 II and
+        # J1's entry records that it measures the same drag curve, so 11.1
+        # deg/s costs it ~40 Nm before gravity — and J2 holds the arm up, which
+        # J1 does not. If it lags the way J1 does, swap it to the cheapest
+        # shape too and give J3 both of the busy ones.
+        #
+        # SAME HEADROOM NOTE AS J1: since the widening above, the travel term
+        # binds at 17 deg and this one allows 20.8, so the demo asks 11.1 deg/s
+        # of a 16 deg/s limit — 69%, the tightest of the three and the reason
+        # this joint is next in line if the shapes get reordered again.
+        #
+        # The HD-25 II drag fit belongs to both joints — J1's entry above
+        # records that J2 measures the same curve, which is what makes it the
+        # drive's characteristic rather than one joint's fault. At 16 deg/s that
+        # is ~45 Nm of the 100 Nm ceiling.
+        #
+        # READ THAT MARGIN AS SMALLER THAN IT LOOKS. The fit was taken on J1, a
+        # VERTICAL axis, where gravity contributes almost nothing — which is the
+        # same reason J1's entry gives for friction dominating there. J2 holds
+        # the arm up, so its real demand is that drag PLUS a gravity term this
+        # joint has never had measured. The 55 Nm apparently left is an upper
+        # bound, not a figure. If a 40 deg demo swing ever reads sluggish or
+        # runs hot on this joint, that unmeasured term is the first suspect.
+        #
+        # Same travel.py caveat as J1: SURVEY WITH `--velocity 0.025`.
+        "velocity_limit": 0.04445,  # joint rev/s = 16°/s — sized by demo.py
+        # UNTOUCHED by the velocity raise, deliberately. demo.py's other ceiling
+        # is accel-derived — sqrt(2 * accel_limit * _TRACKING_LAG) = 0.100 rev/s
+        # here, against 0.0378 from the velocity term — so this stays where the
+        # torque envelope put it and the velocity limit above remains the
+        # binding one. Still true after the 10 s window shortened every peak by
+        # 1.5x; the accel term has 2.6x of margin on it.
         "accel_limit": 0.05,      # gentler ramp to stay within torque envelope
         "slew_rate": 0.01875,     # joint rev/s — clamp how fast the target moves
         "needs_homing": False,
@@ -587,16 +726,34 @@ JOINT_DEFS = [
 
 # ─── A note on J1/J2/J3 travel ───────────────────────────────────────────────
 #
-# The harmonic-drive joints carry very small position limits: ±4.5° on J1,
-# ±6.75° on J2, 9° one-way on J3.  These are the faithful joint-unit conversion
-# of the motor-referenced limits this file used to declare (±1.0, ±1.5 and
-# 0..2.0 motor rev through 80:1), so behaviour is unchanged by the conversion.
+# The harmonic-drive joints carry small position limits: ±20° on all three as
+# of 2026-08-16.  NONE OF THE THREE IS A SURVEY.  J1's and J2's are
+# operator-confirmed — a person at the arm saying how far each goes, which took
+# them ±10° → ±20° together — and J3's is a guess bounded by the side of its
+# travel nobody has measured.  Each joint's own entry above gives the
+# provenance, and they are not the same rung of evidence: the three numbers
+# agreeing is a coincidence of how the confirmations landed, not a measurement
+# that they are the same joint.
 #
-# They do NOT look like real mechanical travel for a camera arm, and they have
-# never been checked against the machine.  Treat them as conservative
-# commissioning limits, not as the joint's range, and measure the real travel
-# before widening them.  Widening is the dangerous direction: these numbers are
-# the only thing standing between a bad keyframe and a hard stop.
+# The ±4.5°/±6.75°/9° this paragraph used to quote were the joint-unit
+# conversion of the motor-referenced limits the file originally declared (±1.0,
+# ±1.5 and 0..2.0 motor rev through 80:1).  All three have since been replaced;
+# the history is kept only because the conversion is where the small numbers
+# came from.
+#
+# They still do NOT look like real mechanical travel for a camera arm.  Treat
+# them as conservative commissioning limits, not as the joint's range, and
+# measure the real travel before widening them.  Widening is the dangerous
+# direction: none of these three has a hard stop, so these numbers are the only
+# thing standing between a bad keyframe and the arm's own structure.
+#
+# WHAT THE DEMO CAN SHOW IS GATED HERE, and that is easy to miss because the
+# symptom appears in demo.py.  demo.py spends _EXCURSION (0.85) of whatever
+# these declare, so a joint's demo swing cannot exceed 0.85 x this range no
+# matter what any velocity limit allows.  J1 and J2 were raised to 21 and
+# 16 deg/s on 2026-08-16 to carry a 40 deg swing, and until a survey widens
+# the numbers below they will keep moving 8.5 deg.  The speed is not the
+# binding gate any more; this is.
 #
 # MEASURING THEM IS WHAT travel.py IS FOR.  None of these three has a hard stop,
 # so the travel cannot be found automatically the way J4's is — an operator jogs

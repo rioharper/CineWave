@@ -373,6 +373,29 @@ async def control_loop(state: SharedState):
                 state.set_status(f"{label} zeroed on its mark — click "
                                  f"Confirm J{MANUAL_HOME_MOTOR_ID} to continue")
 
+            # SAY IT ON THE CONSOLE TOO, added 2026-08-16 after this gate was
+            # missed six launches running. The status line is inside a window
+            # the operator has not necessarily looked at yet; the terminal is
+            # where they just typed the command and where every other startup
+            # message lands. Until now this phase printed NOTHING there, so the
+            # last thing the console said was demo.py's "press Play when the arm
+            # is Ready" — which names a different button, for a state the arm
+            # cannot reach until this one is answered.
+            #
+            # Loud on purpose. Startup stops dead here, indefinitely, and
+            # nothing else on the machine moves until somebody clicks.
+            print("[CTRL] " + "=" * 62)
+            if placing:
+                print(f"[CTRL]   {label} IS FREE — position the elbow by hand now.")
+            else:
+                print(f"[CTRL]   {label} is zeroed on its mark — nothing to place.")
+            print(f"[CTRL]   Then click  «Confirm J{MANUAL_HOME_MOTOR_ID}»  "
+                  f"in the panel header (amber, top right).")
+            print(f"[CTRL]   Startup WAITS HERE. No joint is commanded, no joint "
+                  f"homes, and")
+            print(f"[CTRL]   the sliders stay locked until you do.")
+            print("[CTRL] " + "=" * 62)
+
             while not state.is_manual_home_confirmed() and not state.should_shutdown():
                 # Query only while placing. Commanding a position here is what
                 # made the joint fight the hand that was positioning it.
@@ -397,6 +420,34 @@ async def control_loop(state: SharedState):
             # point: "where the operator put it" is not knowable until they say
             # they are done.
             if placing and not state.should_shutdown():
+                # CLEAR THE FIRMWARE WINDOW FIRST, exactly as phase 2 does for
+                # every other unsurveyed joint — and for the same reason, which
+                # phase 2 states as "a rezero at an arbitrary pose cannot lock
+                # the joint out of its own travel". This joint used to be the
+                # one exception on the arm: phase 0 rezeroed it and phase 2 then
+                # skipped it, because phase 0 had already put it in
+                # `controllers`. Two paths that mean the same thing did
+                # different things, and only one of them was written down.
+                #
+                # Not hypothetical. Read off motor 3 on 2026-08-16, hours after
+                # its survey was retired:
+                #
+                #     motor 3   servopos [-0.083364, +0.165059]
+                #     motor 2   servopos [nan, nan]
+                #
+                # which is `JointTravel.controller_limits()` for the retired
+                # survey, to the last digit of its zero_residual. travel.py
+                # writes servopos in RAM at every zero, RAM survives everything
+                # short of a power cycle, and retiring the calibration FILE does
+                # not reach the controller. Nothing else would have cleared it
+                # either: `_verify_travel_zero` skips a joint with no
+                # calibration entry, so the preflight cannot see it, and the
+                # window describes a frame — the "straight from J2" mark — that
+                # the rezero two lines below is about to replace.
+                await console.command(b"conf set servopos.position_min NaN\n")
+                await asyncio.sleep(0.02)
+                await console.command(b"conf set servopos.position_max NaN\n")
+                await asyncio.sleep(0.02)
                 await console.command(b"d rezero 0\n")
                 await asyncio.sleep(0.05)
                 state.set_target(motor_id, 0.0)
@@ -465,6 +516,17 @@ async def control_loop(state: SharedState):
     if state.should_shutdown():
         await _stop_holding()
         print("[CTRL] Shutdown requested before homing — aborting.")
+        # Name the gate that was never passed. This line was the ONLY trace
+        # left by six consecutive launches that closed while phase 0 was still
+        # waiting, and on its own it reads like the shutdown interrupted work
+        # in progress — when in fact nothing had started, and would not have.
+        if not state.is_manual_home_confirmed():
+            print(f"[CTRL]   J{MANUAL_HOME_MOTOR_ID} was never confirmed, so "
+                  f"phase 0 never finished: no joint was rezeroed, nothing "
+                  f"homed,")
+            print(f"[CTRL]   and no joint was ever commanded this run. Click "
+                  f"«Confirm J{MANUAL_HOME_MOTOR_ID}» next time and startup "
+                  f"will continue.")
         await _stop_all()
         return
 

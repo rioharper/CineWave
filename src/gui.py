@@ -616,10 +616,37 @@ class CineWaveGUI:
         self._update_kf_editor()
 
     def _toggle_playback(self):
+        """Play / Stop, from the button or the P key.
+
+        REFUSES TO START BEFORE THE ARM IS UP, added 2026-08-16. Play was
+        reachable from the moment the panel opened, and pressing it during
+        startup is a trap with no bottom: phase 3 is the only thing that reads
+        playback targets and it is not running yet, so the playhead sweeps, the
+        curves animate, nothing on the arm moves — and `_poll_state` syncs the
+        sliders on `is_playing`, so every dial locks for the duration too.
+        Playing against joints nobody is commanding is not a thing to do
+        quietly.
+
+        `_start_demo_move` already waits for `is_homing_complete()`, so autoplay
+        never had this problem; only the operator could reach it.
+
+        The refusal names what is actually being waited on, because during
+        phase 0 that is a specific thing the operator has to go and do, and
+        "not ready" would send them looking at the arm instead of at the
+        button. Safe to write here: the control loop does not rewrite the
+        status line until phase 3.
+        """
         store = self.state.keyframes
         if store.is_playing():
             store.stop_playback()
-        elif store.count() >= 2:
+            return
+        if not self.state.is_homing_complete():
+            self.state.set_status(
+                "Playback needs the arm up — "
+                + ("still homing..." if self.state.is_manual_home_confirmed()
+                   else f"click Confirm J{MANUAL_HOME_MOTOR_ID} first"))
+            return
+        if store.count() >= 2:
             store.looping = self.loop_btn.get()
             store.start_playback(from_time=0.0)
 
@@ -666,11 +693,18 @@ class CineWaveGUI:
         self._update_kf_editor()
         self.loop_btn.set(True)
         self._on_loop_toggle()
+        # "press Play when the arm is Ready" was the last thing the console
+        # said before startup parked on the Confirm gate, and it names the
+        # wrong button: Play cannot do anything until phase 3 exists, and
+        # phase 3 is on the far side of a handshake this line never mentioned.
+        # Six launches in a row were closed at that gate on 2026-08-16 with the
+        # terminal reading like the arm was ready and waiting on Play.
         print(f"[DEMO] Loaded {count} keyframes over "
               f"{demo.DEMO_DURATION:.0f}s — "
               + ("plays once the arm reports Ready."
                  if self._demo_pending else
-                 "Loop is armed; press Play when the arm is Ready."))
+                 f"Loop is armed. Confirm J{MANUAL_HOME_MOTOR_ID} FIRST, wait "
+                 f"for homing, then press Play."))
 
     def _start_demo_move(self) -> bool:
         """Start the demo once the control loop is past homing.
@@ -1116,11 +1150,59 @@ class CineWaveGUI:
     # ── Slider / Mode Callbacks ──────────────────────────────────────────
 
     def _on_slider(self, motor_id: int, value: float):
-        # Ignore drags during gamepad/playback — those write the target
-        # themselves, and echoing it back would fight the control loop.
-        if (self.state.get_mode() == InputMode.SLIDERS
-                and not self.state.keyframes.is_playing()):
-            self.state.set_target(motor_id, value)
+        """A drag on one joint's handle.
+
+        Only a real pointer event gets here — `Slider.set()` is deliberately
+        silent — so reaching this method means an operator has hold of the
+        joint.
+
+        PLAYBACK USED TO SWALLOW IT, AND THE SWALLOW WAS INVISIBLE. The guard
+        was `not is_playing()`, on the reasoning that echoing a drag back at a
+        target the timeline is also writing would fight the control loop. That
+        much is true. What it missed is that nothing ends playback on its own:
+        `--demo` arms Loop, so the move restarts forever, and control.py takes
+        the playback branch ahead of both the gamepad and the slider every
+        cycle. The operator drags, `_poll_state` snaps the handle back to the
+        playback target 25 times a second, and the joint carries on tracking
+        the move — reported from the machine 2026-08-16 as J3 tracking velocity
+        but refusing to be centred, with nothing anywhere saying why.
+
+        So a drag now STOPS playback and takes the joint. Nothing else on this
+        panel means "I want this joint here, now", and the alternative is
+        asking somebody who has already reached for a control to go and find
+        the transport while the arm keeps moving.
+
+        GAMEPAD MODE IS STILL IGNORED, for a reason that has not changed: there
+        the handle is a readout of the stick rather than an input, `_poll_state`
+        drives it every cycle, and a drag on it is not an instruction — so it
+        must not be allowed to stop anything.
+        """
+        if self.state.get_mode() != InputMode.SLIDERS:
+            return
+
+        # A joint the control loop is not commanding cannot be driven by
+        # writing a target at it, and writing one anyway is worse than doing
+        # nothing: `tgt` on the card moves, which is the whole visible signature
+        # of a command that landed. During phase 0 that is what an operator
+        # reads while the arm is in fact waiting for them to place the elbow and
+        # press Confirm — target moving, torque flat at zero, joint still.
+        # Snap the handle back instead, and let the card's "place by hand" say
+        # why.
+        # Stop playback BEFORE the homed check, not after. Both guards are
+        # right and the order between them is not free: a timeline can be
+        # started before the arm is up (see _toggle_playback), and with the
+        # checks the other way round the un-homed return fired first and left
+        # the operator dragging at a locked slider that _sync_sliders was
+        # snapping back 25 times a second, with no way to reach the take-over.
+        if self.state.keyframes.is_playing():
+            self.state.keyframes.stop_playback()
+
+        joint = self.state.get_joint_snapshot().get(motor_id)
+        if joint is not None and not joint.homed:
+            self._sync_sliders()
+            return
+
+        self.state.set_target(motor_id, value)
 
     def _sync_sliders(self):
         """Pull slider positions from state (gamepad, playback, fault re-sync)."""
@@ -1131,10 +1213,19 @@ class CineWaveGUI:
                 slider.set(joint.target_rev)
 
     def _zero_all(self):
+        # Same argument as _on_slider: this is the operator saying where the
+        # arm should be, and until 2026-08-16 playback overwrote it inside
+        # 20 ms with nothing said. It is the other half of "centre the arm" —
+        # the button and Space reach it, the J3 slider reaches the other — so
+        # leaving one of the two silently inert would just move the report.
+        if self.state.keyframes.is_playing():
+            self.state.keyframes.stop_playback()
         for motor_id, slider in self.sliders.items():
-            # Clamped, because zero is outside some joints' travel — J3 runs
-            # 0.0 … 2.0 — and the handle must not claim a pose the control
-            # loop will refuse to command.
+            # Clamped, because zero is not inside every joint's travel — an
+            # asymmetric or one-directional range need not contain it — and the
+            # handle must not claim a pose the control loop will refuse to
+            # command. (J3 was the example here while it ran 0.0 … 2.0; it is
+            # symmetric about its placed pose now, so zero IS its centre.)
             value = max(slider.minimum, min(slider.maximum, 0.0))
             slider.set(value)
             self.state.set_target(motor_id, value)
@@ -1229,8 +1320,23 @@ class CineWaveGUI:
 
             if estopped:
                 dot_color, text = t.DANGER, "e-stop"
-            elif jdef.get("needs_homing", False) and not joint.homed:
-                dot_color, text = t.WARN, "unhomed"
+            elif not joint.homed:
+                # ANY un-homed joint says so. This used to read
+                # `needs_homing and not homed`, which excluded exactly the one
+                # joint that spends real time un-homed with an operator looking
+                # at it: the manual-home elbow does not seek a stop, so
+                # needs_homing is False, so during the placement window it fell
+                # through to "idle" — the same word a joint shows when it is
+                # simply not doing anything. A joint waiting for a hand and a
+                # joint that is dead looked identical, and phase 3 skips
+                # anything that never reaches homed=True for the whole session.
+                #
+                # Reported 2026-08-16 as J3 sitting at 0 torque with a target
+                # that moved and a joint that did not. It was doing precisely
+                # what phase 0 asks of it and there was nowhere to read that.
+                dot_color = t.WARN
+                text = ("place by hand" if motor_id == MANUAL_HOME_MOTOR_ID
+                        else "unhomed")
             elif joint.enabled:
                 dot_color, text = t.OK, "live"
             else:
